@@ -1,0 +1,22 @@
+# Gradle & Android build artifacts
+.gradle/
+.kotlin/
+**/build/
+local.properties
+*.iml
+.idea/
+.cxx/
+
+# macOS & temporary files
+.DS_Store
+*.log
+*.tmp
+
+# Large binary build outputs & device captures (generated locally)
+outputs/*.apk
+outputs/*.idsig
+outputs/*.png
+outputs/*.mp4
+outputs/shots/*.png
+outputs/shots/*.xml
+outputs/对比截图/

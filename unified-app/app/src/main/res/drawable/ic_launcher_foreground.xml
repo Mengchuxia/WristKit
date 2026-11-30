@@ -1,0 +1,49 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- 腕刻 WristKit 启动图标前景：腕表 + 实况进度弧。原创图形，GPL-3.0-only。 -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+
+    <!-- 上表带 -->
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M45,24.5 A5.5,5.5 0 0 1 50.5,19 L57.5,19 A5.5,5.5 0 0 1 63,24.5 L63,34 L45,34 Z" />
+    <!-- 下表带 -->
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M45,74 L63,74 L63,83.5 A5.5,5.5 0 0 1 57.5,89 L50.5,89 A5.5,5.5 0 0 1 45,83.5 Z" />
+
+    <!-- 表体 -->
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M44,28.5 H64 A10,10 0 0 1 74,38.5 V69.5 A10,10 0 0 1 64,79.5 H44 A10,10 0 0 1 34,69.5 V38.5 A10,10 0 0 1 44,28.5 Z" />
+
+    <!-- 表盘 -->
+    <path
+        android:fillColor="#122B66"
+        android:pathData="M45,34.5 H63 A6.5,6.5 0 0 1 69.5,41 V67 A6.5,6.5 0 0 1 63,73.5 H45 A6.5,6.5 0 0 1 38.5,67 V41 A6.5,6.5 0 0 1 45,34.5 Z" />
+
+    <!-- 实况进度弧（约 70%） -->
+    <path
+        android:strokeColor="#6FE3FF"
+        android:strokeWidth="3.6"
+        android:strokeLineCap="round"
+        android:fillColor="#00000000"
+        android:pathData="M47.4,63.4 A11.5,11.5 0 1 1 65.1,57" />
+
+    <!-- 指针 -->
+    <path
+        android:strokeColor="#FFFFFF"
+        android:strokeWidth="3"
+        android:strokeLineCap="round"
+        android:fillColor="#00000000"
+        android:pathData="M54,54 L54,45.5" />
+    <path
+        android:strokeColor="#FFFFFF"
+        android:strokeWidth="3"
+        android:strokeLineCap="round"
+        android:fillColor="#00000000"
+        android:pathData="M54,54 L60.5,57.5" />
+</vector>

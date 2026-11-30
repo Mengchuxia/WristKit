@@ -1,0 +1,729 @@
+package dev.wristkit.wristlive;
+
+import android.app.NotificationManager;
+import android.content.ContentProvider;
+import android.content.ContentProviderClient;
+import android.content.ContentValues;
+import android.content.Context;
+import android.content.Intent;
+import android.content.SharedPreferences;
+import android.database.Cursor;
+import android.net.Uri;
+import android.os.Bundle;
+import android.os.RemoteException;
+import android.os.SystemClock;
+import android.provider.Settings;
+
+import org.json.JSONException;
+import org.json.JSONObject;
+
+import dev.wristkit.PlatformProfile;
+
+import java.util.ArrayList;
+import java.util.LinkedHashMap;
+import java.util.Map;
+
+/**
+ * Cross-process settings & IPC provider shared between the assistant UI,
+ * com.miui.notification (Super Island catalog), and com.huawei.health
+ * (Watch Live Window relay & Bidirectional/Unidirectional DND sync).
+ */
+public final class SourceSettings extends ContentProvider {
+    public static final Uri URI = Uri.parse("content://dev.wristkit.sources");
+
+    /**
+     * 配置推送广播。
+     *
+     * <p>ColorOS 上 {@code com.huawei.health} 的 targetSdk 是 35，受 Android 11+
+     * 包可见性限制，它在 PackageManager 层根本解析不到本应用的 Provider
+     * （表现为 {@code Failed to find provider info}）。Provider 这条路只能作为
+     * 兜底，真正可靠的配置下发是这条广播：界面侧每次改动主动推给宿主进程，
+     * 宿主在 {@code :DaemonService} 里动态注册接收器接住。
+     */
+    public static final String ACTION_PUSH_CONFIG = "dev.wristkit.PUSH_CONFIG";
+    public static final String EXTRA_CONFIG = "config";
+
+    public static final String LINKAGE_ENABLED_KEY = "linkage.enabled";
+    static final Uri LINKAGE_URI = URI.buildUpon().appendPath("linkage").build();
+    static final Uri DND_REQUEST_URI = URI.buildUpon().appendPath("dnd-request").build();
+
+    public static final int FOCUS = 1;
+    public static final int MEDIA = 2;
+    public static final int CALL = 4;
+    public static final int OBSERVED = 8;
+
+    public static final int DND_OFF = 0;
+    public static final int DND_BIDIRECTIONAL = 1;
+    public static final int DND_PHONE_TO_WATCH = 2;
+    public static final int DND_WATCH_TO_PHONE = 3;
+
+    private static final String KEY_LIVE_ENABLED = "live.enabled";
+    private static final String KEY_LIVE_SYNC_ALL_FOCUS = "live.sync_all_focus";
+    private static final String KEY_LIVE_SYNC_MEDIA = "live.sync_media";
+    private static final String KEY_LIVE_SYNC_CALL = "live.sync_call";
+    /**
+     * 宽松来源模式：把「用户已勾选来源」的常驻通知也当作实况候选。
+     * Android 16 之前的 ColorOS 流体云不带原生提升标记，只能靠这条路径识别。
+     */
+
+    /**
+     * 实况窗模板类型。华为官方文档中 3 表示「进度可视化」模板，
+     * 1 表示基础文本模板。项目的进度参数一直写死为 1，
+     * 手表端是否按 1 渲染进度条需真机比对，故做成可切换。
+     */
+    private static final String KEY_LIVE_PROGRESS_TEMPLATE = "live.progress_template";
+
+    /** 勿扰穿透名单：这些包名的通知在手机勿扰期间仍然推送到手表。 */
+    private static final String KEY_DND_PASS_APPS = "dnd.pass_apps";
+
+    private static final String KEY_DND_MODE = "dnd.mode";
+    private static final String KEY_DND_LAST_DIR = "dnd.last_sync_dir";
+    private static final String KEY_DND_LAST_TIME = "dnd.last_sync_time";
+    private static final String KEY_DND_LAST_STATE = "dnd.last_sync_state";
+    private static final String KEY_DND_WATCH_STATE = "dnd.last_watch_state";
+
+    private static final String KEY_DND_CONFIRMED = "dnd.confirmed";
+    private static final String KEY_DND_STATUS = "dnd.status";
+    private static final String KEY_DND_REQUEST = "dnd.request";
+
+    /** Provider 不可达日志的限流时间戳（elapsedRealtime）。 */
+    private static volatile long unreachableLoggedAt;
+    private int expectedWatch = -1;
+    private int expectedPhone = -1;
+    private long watchEchoUntil;
+    private long phoneEchoUntil;
+    private Map<String, Source> cachedCatalog;
+
+    public static boolean isSupportedPhone() {
+        return PlatformProfile.isSupported();
+    }
+
+    /** 当前设备的厂商家族名，用于 UI 文案。 */
+    public static String phoneFamilyLabel() {
+        return PlatformProfile.familyLabel();
+    }
+
+    public static boolean isLinkageEnabled(Context context) {
+        return isSupportedPhone() && prefs(context).getBoolean(LINKAGE_ENABLED_KEY, false);
+    }
+
+    public static void setLinkageEnabled(Context context, boolean enabled) {
+        if (enabled && !isSupportedPhone()) return;
+        prefs(context).edit().putBoolean(LINKAGE_ENABLED_KEY, enabled).apply();
+        publish(context);
+    }
+
+    /**
+     * 通知宿主「配置变了」：本地观察者 + 广播推送。
+     *
+     * <p>广播是 ColorOS 上唯一真正到达宿主进程的路径，见
+     * {@link #ACTION_PUSH_CONFIG} 的说明。
+     */
+    private static void publish(Context context) {
+        try {
+            context.getContentResolver().notifyChange(LINKAGE_URI, null);
+        } catch (RuntimeException ignored) {
+            // Provider 不可用时通知失败不影响广播。
+        }
+        pushConfig(context);
+    }
+
+    /**
+     * 把完整配置打包后广播给 {@code com.huawei.health:DaemonService}。
+     *
+     * <p>宿主收到后写入进程内缓存，{@code XiaomiLiveRelay} 优先使用它，
+     * 不再依赖跨进程 Provider 是否可见。
+     */
+    public static void pushConfig(Context context) {
+        if (context == null) return;
+        try {
+            Bundle config = new Bundle();
+            config.putBoolean("liveEnabled", isLinkageEnabled(context) && isLiveEnabled(context));
+            config.putBoolean("syncAllFocus", isSyncAllFocus(context));
+            config.putBoolean("syncMedia", isSyncMedia(context));
+            config.putBoolean("syncCall", isSyncCall(context));
+            config.putBoolean("probe", prefs(context).getBoolean("live.probe", false));
+            config.putInt("progressTemplate", getProgressTemplate(context));
+            java.util.ArrayList<String> enabledPackages = new java.util.ArrayList<>();
+            java.util.ArrayList<Integer> categories = new java.util.ArrayList<>();
+            for (Map.Entry<String, Source> entry : list(context).entrySet()) {
+                if (!enabled(context, entry.getKey())) continue;
+                enabledPackages.add(entry.getKey());
+                categories.add(entry.getValue().categories);
+            }
+            appendMissingEnabled(context, enabledPackages, categories);
+            config.putStringArrayList("enabledPackages", enabledPackages);
+            config.putIntegerArrayList("categoryValues", categories);
+            Intent intent = new Intent(ACTION_PUSH_CONFIG);
+            intent.putExtra(EXTRA_CONFIG, config);
+            context.sendBroadcast(intent);
+        } catch (RuntimeException error) {
+            android.util.Log.w("SourceSettings", "pushConfig failed", error);
+        }
+    }
+
+    /**
+     * 把「勾选了、但不在系统来源清单里」的包补进启用列表。
+     *
+     * <p>ColorOS 没有可枚举的流体云来源目录（{@link #list} 依赖小米的焦点通知分组），
+     * 于是 {@code list()} 里没有时钟这类实际在推卡的包。只按 {@code list()} 生成
+     * {@code enabledPackages}，推给宿主后会把所有源都判成「未启用」，卡片被整体过滤。
+     * 这里以 SharedPreferences 里的真实勾选状态为准补齐——那正是 {@link #enabled} 读的地方。
+     */
+    private static void appendMissingEnabled(Context context,
+                                             java.util.List<String> packages,
+                                             java.util.List<Integer> categories) {
+        try {
+            for (Map.Entry<String, ?> entry : prefs(context).getAll().entrySet()) {
+                String key = entry.getKey();
+                if (!(entry.getValue() instanceof Boolean) || !((Boolean) entry.getValue())) continue;
+                if (!looksLikePackage(key) || packages.contains(key)) continue;
+                packages.add(key);
+                categories.add(0);
+            }
+        } catch (RuntimeException ignored) {
+            // 补齐失败不影响已收集到的启用项。
+        }
+    }
+
+    /** 粗判一个偏好键是不是包名（排除 live.* / dnd.* 这类设置项）。 */
+    private static boolean looksLikePackage(String key) {
+        if (key == null || key.startsWith("live.") || key.startsWith("dnd.")) return false;
+        int first = key.indexOf('.');
+        return first > 0 && key.indexOf('.', first + 1) > 0 && key.length() < 80;
+    }
+
+    public static boolean hostLinkageEnabled(Context context) {
+        try {
+            Bundle result = callHost(context, "linkage_config", null, null);
+            return result != null && result.getBoolean("enabled");
+        } catch (RuntimeException error) {
+            return false;
+        }
+    }
+
+    /**
+     * 跨进程读取本 Provider。
+     *
+     * <p>不能直接用 {@link android.content.ContentResolver#call(Uri, String, String, Bundle)}：
+     * 该方法只查询调用方进程内已缓存的 Provider 句柄，句柄不存在时直接抛
+     * {@code IllegalArgumentException: Unknown authority}，不会主动拉取。
+     * 被 hook 的宿主进程（如 com.huawei.health:DaemonService）在 ColorOS 上首次调用
+     * 时就没有缓存句柄，表现为联动全部静默失效。这里显式获取客户端句柄。
+     *
+     * @return Provider 返回的 Bundle；无法获取或调用失败时返回 null，由调用方记录诊断。
+     */
+    public static Bundle callHost(Context context, String method, String arg, Bundle extras) {
+        if (context == null || method == null) return null;
+        ContentProviderClient client = null;
+        // debug 提示：这里每 30 秒最多打一条「Provider 不可达」日志。
+        try {
+            client = context.getContentResolver().acquireContentProviderClient(URI);
+            if (client == null) {
+                // ColorOS 的 OplusAppStartupManager 会阻止「其它应用拉起本模块」，
+                // 这里每收一条通知都会失败，日志必须限流，否则刷满 logcat。
+                long now = android.os.SystemClock.elapsedRealtime();
+                if (now - unreachableLoggedAt > 30_000L) {
+                    unreachableLoggedAt = now;
+                    android.util.Log.w("SourceSettings",
+                            "acquireContentProviderClient returned null for " + URI
+                                    + " (host cannot start this app on current ROM)");
+                }
+                return null;
+            }
+            return client.call(method, arg, extras);
+        } catch (RemoteException | RuntimeException error) {
+            android.util.Log.w("SourceSettings", "callHost(" + method + ") failed", error);
+            return null;
+        } finally {
+            if (client != null) {
+                try {
+                    client.close();
+                } catch (RuntimeException ignored) {
+                    // 关闭失败不影响本次结果。
+                }
+            }
+        }
+    }
+
+    public static boolean isCalendarAlarmEnabled(Context context) {
+        return prefs(context).getBoolean("calendar.alarm_enabled", false);
+    }
+
+    public static void setCalendarAlarmEnabled(Context context, boolean enabled) {
+        prefs(context).edit().putBoolean("calendar.alarm_enabled", enabled).apply();
+    }
+
+    public static boolean sendsToWatch(int mode) {
+        return mode == DND_BIDIRECTIONAL || mode == DND_PHONE_TO_WATCH;
+    }
+
+    private static boolean sendsToPhone(int mode) {
+        return mode == DND_BIDIRECTIONAL || mode == DND_WATCH_TO_PHONE;
+    }
+
+    public static void requestPhoneSync(Context context) {
+        if (!sendsToWatch(getDndMode(context))) return;
+        prefs(context).edit().putLong(KEY_DND_REQUEST, prefs(context).getLong(KEY_DND_REQUEST, 0) + 1)
+                .putString(KEY_DND_STATUS, "watch_pending").apply();
+        context.getContentResolver().notifyChange(DND_REQUEST_URI, null);
+    }
+
+    public static String getDndStatus(Context context) {
+        return prefs(context).getString(KEY_DND_STATUS, "");
+    }
+
+    /**
+     * ColorOS 流体云常见来源应用预置名单。
+     *
+     * <p>注意：ColorOS 的流体云由场景服务（{@code com.coloros.sceneservice}）代发，
+     * 应用只提供数据。这里列的是数据来源应用，不是代发方。任何被探针捕获的新应用
+     * 会自动进 OBSERVED 分组，不需要手动维护这个列表。
+     */
+    private static final String[] ORIGINAL_PACKAGES = {
+            "com.sankuai.meituan",
+            "com.sankuai.meituan.takeoutnew",
+            "me.ele",
+            "com.taobao.taobao",
+            "com.jingdong.app.mall",
+            "com.sdu.didi.psnger",
+            "com.autonavi.minimap",
+            "com.MobileTicket",
+            "ctrip.android.view",
+            "com.cainiao.wireless",
+            "com.sf.activity",
+            "com.coloros.alarmclock",
+            "com.coloros.weather2"
+    };
+    private static final String[] ORIGINAL_LABELS = {
+            "美团",
+            "美团外卖",
+            "饿了么",
+            "淘宝",
+            "京东",
+            "滴滴出行",
+            "高德地图",
+            "铁路12306",
+            "携程旅行",
+            "菜鸟",
+            "顺丰速运",
+            "时钟",
+            "天气"
+    };
+
+    /** 媒体播放类来源：卡片走 media.seedling.client（无通知载体），单独一组便于勾选。 */
+    private static final String[] MEDIA_PACKAGES = {
+            "tv.danmaku.bili",
+            "com.ss.android.ugc.aweme",
+            "com.netease.cloudmusic",
+            "com.tencent.qqmusic",
+            "com.kugou.android",
+            "com.kuwo.player",
+            "com.ximalaya.ting.android"
+    };
+    private static final String[] MEDIA_LABELS = {
+            "哔哩哔哩",
+            "抖音",
+            "网易云音乐",
+            "QQ音乐",
+            "酷狗音乐",
+            "酷我音乐",
+            "喜马拉雅"
+    };
+
+    /** 预置媒体来源包名，供 {@link #list} 与媒体卡归因共用。 */
+    public static String[] mediaPackages() {
+        return MEDIA_PACKAGES.clone();
+    }
+
+    public static final class Source {
+        public final String pkg;
+        public final String title;
+        public final int categories;
+
+        public Source(String pkg, String title, int categories) {
+            this.pkg = pkg;
+            this.title = title;
+            this.categories = categories;
+        }
+    }
+
+    private static SharedPreferences prefs(Context context) {
+        return context.getSharedPreferences("sources", Context.MODE_PRIVATE);
+    }
+
+    public static Map<String, Source> list(Context context) {
+        Map<String, Source> sources = new LinkedHashMap<>();
+        if (readGroup(context, FOCUS).length() == 0) {
+            for (int i = 0; i < ORIGINAL_PACKAGES.length; i++) {
+                merge(sources, ORIGINAL_PACKAGES[i], ORIGINAL_LABELS[i], FOCUS);
+            }
+        }
+        if (readGroup(context, MEDIA).length() == 0) {
+            for (int i = 0; i < MEDIA_PACKAGES.length; i++) {
+                merge(sources, MEDIA_PACKAGES[i], MEDIA_LABELS[i], MEDIA);
+            }
+        }
+        for (int category : new int[]{FOCUS, MEDIA, CALL, OBSERVED}) {
+            JSONObject group = readGroup(context, category);
+            group.keys().forEachRemaining(pkg -> merge(sources, pkg, group.optString(pkg, pkg), category));
+        }
+        return sources;
+    }
+
+    public static int catalogCount(Context context) {
+        return list(context).size();
+    }
+
+    public static boolean hasXiaomiCatalog(Context context) {
+        return readGroup(context, FOCUS).length() > 0
+                || readGroup(context, MEDIA).length() > 0
+                || readGroup(context, CALL).length() > 0;
+    }
+
+    private static void merge(Map<String, Source> sources, String pkg, String title, int category) {
+        Source old = sources.get(pkg);
+        String label = title.equals(pkg) && old != null ? old.title : title;
+        sources.put(pkg, new Source(pkg, label, category | (old == null ? 0 : old.categories)));
+    }
+
+    private static JSONObject readGroup(Context context, int category) {
+        try {
+            return new JSONObject(prefs(context).getString("catalog." + category, "{}"));
+        } catch (JSONException ignored) {
+            return new JSONObject();
+        }
+    }
+
+    public static void setEnabled(Context context, String name, boolean enabled) {
+        prefs(context).edit().putBoolean(name, enabled).apply();
+        publish(context);
+    }
+
+    public static boolean enabled(Context context, String name) {
+        return prefs(context).getBoolean(name, false);
+    }
+
+    public static boolean isLiveEnabled(Context context) {
+        return prefs(context).getBoolean(KEY_LIVE_ENABLED, true);
+    }
+
+    public static void setLiveEnabled(Context context, boolean enabled) {
+        prefs(context).edit().putBoolean(KEY_LIVE_ENABLED, enabled).apply();
+        publish(context);
+    }
+
+    public static boolean isSyncAllFocus(Context context) {
+        return prefs(context).getBoolean(KEY_LIVE_SYNC_ALL_FOCUS, false);
+    }
+
+    public static void setSyncAllFocus(Context context, boolean enabled) {
+        prefs(context).edit().putBoolean(KEY_LIVE_SYNC_ALL_FOCUS, enabled).apply();
+        publish(context);
+    }
+
+    public static boolean isSyncMedia(Context context) {
+        return prefs(context).getBoolean(KEY_LIVE_SYNC_MEDIA, false);
+    }
+
+    public static void setSyncMedia(Context context, boolean enabled) {
+        prefs(context).edit().putBoolean(KEY_LIVE_SYNC_MEDIA, enabled).apply();
+        publish(context);
+    }
+
+    public static boolean isSyncCall(Context context) {
+        return prefs(context).getBoolean(KEY_LIVE_SYNC_CALL, false);
+    }
+
+    public static void setSyncCall(Context context, boolean enabled) {
+        prefs(context).edit().putBoolean(KEY_LIVE_SYNC_CALL, enabled).apply();
+        publish(context);
+    }
+
+    /**
+     * 实况窗模板类型：1 = 基础文本，3 = 进度可视化（华为官方取值）。
+     * 默认 1，与改动前的行为一致；改 3 用于真机比对进度条是否出现。
+     */
+    public static int getProgressTemplate(Context context) {
+        return prefs(context).getInt(KEY_LIVE_PROGRESS_TEMPLATE, 1) == 3 ? 3 : 1;
+    }
+
+    public static void setProgressTemplate(Context context, int template) {
+        prefs(context).edit().putInt(KEY_LIVE_PROGRESS_TEMPLATE, template == 3 ? 3 : 1).apply();
+        publish(context);
+    }
+
+    /**
+     * 勿扰穿透名单。手机处于勿扰、通知按规则本该被拦下时，
+     * 名单内应用的通知仍然推送到手表，避免漏掉家人消息这类关键提醒。
+     */
+    public static java.util.Set<String> getDndPassApps(Context context) {
+        String raw = prefs(context).getString(KEY_DND_PASS_APPS, "");
+        java.util.Set<String> packages = new java.util.LinkedHashSet<>();
+        if (raw == null || raw.isEmpty()) return packages;
+        for (String item : raw.split(",")) {
+            String trimmed = item.trim();
+            if (!trimmed.isEmpty()) packages.add(trimmed);
+        }
+        return packages;
+    }
+
+    public static void setDndPassApps(Context context, java.util.Set<String> packages) {
+        StringBuilder builder = new StringBuilder();
+        if (packages != null) {
+            for (String item : packages) {
+                if (item == null || item.trim().isEmpty()) continue;
+                if (builder.length() > 0) builder.append(',');
+                builder.append(item.trim());
+            }
+        }
+        prefs(context).edit().putString(KEY_DND_PASS_APPS, builder.toString()).apply();
+        publish(context);
+    }
+
+    public static boolean isDndPassApp(Context context, String packageName) {
+        return packageName != null && getDndPassApps(context).contains(packageName);
+    }
+
+    public static int getDndMode(Context context) {
+        return isLinkageEnabled(context) ? getDndPreference(context) : DND_OFF;
+    }
+
+    public static int getDndPreference(Context context) {
+        int mode = prefs(context).getInt(KEY_DND_MODE, DND_OFF);
+        return sendsToPhone(mode) ? DND_WATCH_TO_PHONE : DND_OFF;
+    }
+
+    public static void setDndMode(Context context, int mode) {
+        int safe = sendsToPhone(mode) ? DND_WATCH_TO_PHONE : DND_OFF;
+        prefs(context).edit().putInt(KEY_DND_MODE, safe).remove(KEY_DND_STATUS).apply();
+    }
+
+    public static String getLastDndSyncDir(Context context) {
+        return prefs(context).getString(KEY_DND_LAST_DIR, "");
+    }
+
+    public static long getLastDndSyncTime(Context context) {
+        SharedPreferences settings = prefs(context);
+        return settings.getBoolean(KEY_DND_CONFIRMED, false)
+                ? settings.getLong(KEY_DND_LAST_TIME, 0L) : 0L;
+    }
+
+    public static int getLastDndSyncState(Context context) {
+        return prefs(context).getInt(KEY_DND_LAST_STATE, -1);
+    }
+
+    public static int getLastWatchDndState(Context context) {
+        return prefs(context).getInt(KEY_DND_WATCH_STATE, -1);
+    }
+
+    public static boolean isPhoneDndActive(Context context) {
+        int zen = Settings.Global.getInt(context.getContentResolver(), "zen_mode", -1);
+        if (zen >= 0) return zen != 0;
+        NotificationManager manager = context.getSystemService(NotificationManager.class);
+        if (manager == null) return false;
+        int filter = manager.getCurrentInterruptionFilter();
+        return filter != NotificationManager.INTERRUPTION_FILTER_UNKNOWN
+                && filter != NotificationManager.INTERRUPTION_FILTER_ALL;
+    }
+
+    public static boolean hasDndPolicyAccess(Context context) {
+        try {
+            NotificationManager nm = context.getSystemService(NotificationManager.class);
+            return nm != null && nm.isNotificationPolicyAccessGranted();
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
+
+    @Override public boolean onCreate() { return true; }
+
+    /**
+     * 解析调用方包名。
+     *
+     * <p>{@link #getCallingPackage()} 依赖调用方是否被记入 Provider 的调用栈，
+     * 经 {@link ContentProviderClient#call} 进入时可能为空。此时退回按调用 UID
+     * 反查包名，保证宿主白名单判定不会因 IPC 方式变化而失效。
+     */
+    private String resolveCaller(Context context) {
+        String caller = getCallingPackage();
+        if (caller != null) return caller;
+        try {
+            String[] packages = context.getPackageManager().getPackagesForUid(android.os.Binder.getCallingUid());
+            return packages != null && packages.length > 0 ? packages[0] : null;
+        } catch (RuntimeException error) {
+            return null;
+        }
+    }
+
+    @Override public synchronized Bundle call(String method, String arg, Bundle extras) {
+        Bundle result = new Bundle();
+        Context context = getContext();
+        if (context == null || method == null) return result;
+        String caller = resolveCaller(context);
+
+        if ("com.miui.notification".equals(caller) && "catalog".equals(method) && extras != null) {
+            int category = extras.getInt("category");
+            if (category == FOCUS || category == MEDIA || category == CALL) {
+                storeCatalog(category, extras);
+            }
+            return result;
+        }
+
+        if ("com.huawei.health".equals(caller)) {
+            switch (method) {
+                case "linkage_config":
+                    result.putBoolean("enabled", isLinkageEnabled(context));
+                    return result;
+                case "status": {
+                    if (!validPackage(arg)) return result;
+                    if (cachedCatalog == null) cachedCatalog = list(context);
+                    Source known = cachedCatalog.get(arg);
+                    if (known == null && extras != null && extras.getBoolean("observed")) {
+                        JSONObject group = readGroup(context, OBSERVED);
+                        if (group.length() < 512) {
+                            try {
+                                group.put(arg, extras.getString("label", arg));
+                                prefs(context).edit().putString("catalog." + OBSERVED, group.toString()).apply();
+                                cachedCatalog = null;
+                            } catch (JSONException ignored) { }
+                        }
+                    }
+                    result.putBoolean("liveEnabled", isLinkageEnabled(context) && isLiveEnabled(context));
+                    result.putBoolean("syncAllFocus", isSyncAllFocus(context));
+                    result.putBoolean("syncMedia", isSyncMedia(context));
+                    result.putBoolean("syncCall", isSyncCall(context));
+                    result.putBoolean("probe", prefs(context).getBoolean("live.probe", false));
+                    result.putInt("categories", known == null ? 0 : known.categories);
+                    result.putBoolean("enabled", enabled(context, arg));
+                    return result;
+                }
+                case "calendar_config":
+                    result.putBoolean("enabled", isLinkageEnabled(context) && isCalendarAlarmEnabled(context));
+                    return result;
+                case "dnd_config":
+                    result.putInt("mode", getDndMode(context));
+                    result.putLong("request", prefs(context).getLong(KEY_DND_REQUEST, 0));
+                    result.putStringArray("passApps", getDndPassApps(context).toArray(new String[0]));
+                    return result;
+                case "begin_watch_write":
+                    if (sendsToWatch(getDndMode(context)) && validDndState(arg)) {
+                        expectedWatch = Integer.parseInt(arg);
+                        watchEchoUntil = SystemClock.elapsedRealtime() + 8_000;
+                        result.putBoolean("allowed", true);
+                        putDndStatus(context, "watch_pending");
+                    }
+                    return result;
+                case "end_watch_write":
+                    expectedWatch = -1;
+                    return result;
+                case "phone_changed":
+                    if (validDndState(arg)) {
+                        int observed = Integer.parseInt(arg);
+                        if (expectedPhone == observed && SystemClock.elapsedRealtime() <= phoneEchoUntil) {
+                            result.putBoolean("echo", true);
+                        } else {
+                            expectedPhone = -1;
+                        }
+                    }
+                    return result;
+                case "watch_changed":
+                    if (isLinkageEnabled(context) && validDndState(arg)) {
+                        int state = Integer.parseInt(arg);
+                        int previous = getLastWatchDndState(context);
+                        prefs(context).edit().putInt(KEY_DND_WATCH_STATE, state).apply();
+                        boolean echo = expectedWatch == state && SystemClock.elapsedRealtime() <= watchEchoUntil;
+                        if (echo || !sendsToPhone(getDndMode(context))) return result;
+                        if (!hasDndPolicyAccess(context)) {
+                            putDndStatus(context, "phone_permission");
+                            return result;
+                        }
+                        if (previous != state || isPhoneDndActive(context) != (state == 1)) {
+                            expectedPhone = state;
+                            phoneEchoUntil = SystemClock.elapsedRealtime() + 3_000;
+                            result.putBoolean("apply", true);
+                        }
+                    }
+                    return result;
+                case "report_watch_dnd":
+                    if (validDndState(arg) && sendsToPhone(getDndMode(context))) {
+                        recordDndSync(context, "watch_to_phone", Integer.parseInt(arg));
+                    }
+                    return result;
+                case "report_phone_dnd":
+                    if (validDndState(arg) && sendsToWatch(getDndMode(context))) {
+                        recordDndSync(context, "phone_to_watch", Integer.parseInt(arg));
+                    }
+                    return result;
+                case "report_phone_guard":
+                    if (validDndState(arg) && sendsToWatch(getDndMode(context))) {
+                        prefs(context).edit()
+                                .putString(KEY_DND_LAST_DIR, "phone_guard")
+                                .putBoolean(KEY_DND_CONFIRMED, true)
+                                .putLong(KEY_DND_LAST_TIME, System.currentTimeMillis())
+                                .putInt(KEY_DND_LAST_STATE, Integer.parseInt(arg))
+                                .putString(KEY_DND_STATUS, "watch_dsoftbus_guard")
+                                .apply();
+                    }
+                    return result;
+                case "watch_apply_failed":
+                    expectedPhone = -1;
+                    putDndStatus(context, "phone_failed");
+                    return result;
+                case "dnd_status":
+                    if (arg != null && sendsToWatch(getDndMode(context))) putDndStatus(context, arg);
+                    return result;
+                default:
+                    return result;
+            }
+        }
+        return result;
+    }
+
+    private static boolean validDndState(String value) {
+        return "0".equals(value) || "1".equals(value);
+    }
+
+    private static void putDndStatus(Context context, String status) {
+        prefs(context).edit().putString(KEY_DND_STATUS, status).apply();
+    }
+
+    private static void recordDndSync(Context context, String direction, int state) {
+        prefs(context).edit().putString(KEY_DND_LAST_DIR, direction)
+                .putBoolean(KEY_DND_CONFIRMED, true)
+                .putLong(KEY_DND_LAST_TIME, System.currentTimeMillis())
+                .putInt(KEY_DND_LAST_STATE, state)
+                .remove(KEY_DND_STATUS)
+                .apply();
+    }
+
+    private void storeCatalog(int category, Bundle extras) {
+        ArrayList<String> packages = extras.getStringArrayList("packages");
+        ArrayList<String> labels = extras.getStringArrayList("labels");
+        if (packages == null || labels == null || packages.size() != labels.size()
+                || packages.isEmpty() || packages.size() > 512) return;
+        JSONObject group = new JSONObject();
+        for (int i = 0; i < packages.size(); i++) {
+            String pkg = packages.get(i);
+            String label = labels.get(i);
+            if (!validPackage(pkg) || label == null || label.length() > 120) continue;
+            try {
+                group.put(pkg, label);
+            } catch (JSONException ignored) { }
+        }
+        if (group.length() > 0 && getContext() != null) {
+            prefs(getContext()).edit().putString("catalog." + category, group.toString()).apply();
+            cachedCatalog = null;
+        }
+    }
+
+    private static boolean validPackage(String name) {
+        return name != null && name.length() <= 180 && name.matches("[A-Za-z][A-Za-z0-9_.]+");
+    }
+
+    @Override public Cursor query(Uri uri, String[] p, String s, String[] a, String sort) { return null; }
+    @Override public String getType(Uri uri) { return null; }
+    @Override public Uri insert(Uri uri, ContentValues v) { throw new UnsupportedOperationException(); }
+    @Override public int delete(Uri uri, String s, String[] a) { throw new UnsupportedOperationException(); }
+    @Override public int update(Uri uri, ContentValues v, String s, String[] a) { throw new UnsupportedOperationException(); }
+}

@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string-array name="xposed_scope">
+        <item>com.huawei.health</item>
+        <item>com.android.deskclock</item>
+        <item>com.android.calendar</item>
+        <item>com.miui.notification</item>
+        <item>com.android.systemui</item>
+        <item>com.coloros.alarmclock</item>
+        <item>com.oplus.alarmclock</item>
+    </string-array>
+</resources>
