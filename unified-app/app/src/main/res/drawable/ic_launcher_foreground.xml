@@ -1,73 +1,46 @@
 <?xml version="1.0" encoding="utf-8"?>
-<!-- 腕刻 WristKit 启动图标前景：腕表 + 实况进度弧 + 同步光环。原创图形，GPL-3.0-only。 -->
+<!-- 腕刻 WristKit 启动图标前景：极简腕表 + 65% 进度弧。原创图形，GPL-3.0-only。 -->
 <vector xmlns:android="http://schemas.android.com/apk/res/android"
     android:width="108dp"
     android:height="108dp"
     android:viewportWidth="108"
     android:viewportHeight="108">
 
-    <!-- 同步光环 -->
-    <path
-        android:strokeColor="#40E0FF"
-        android:strokeAlpha="0.35"
-        android:strokeWidth="2.2"
-        android:fillColor="#00000000"
-        android:pathData="M54,15.5 A38.5,38.5 0 1 1 20.3,78.4" />
-
     <!-- 上表带 -->
     <path
-        android:fillColor="#FFFFFF"
-        android:pathData="M46,16.5 L62,16.5 A4.5,4.5 0 0 1 66.5,21 L66.5,26.5 A4.5,4.5 0 0 1 62,31 L46,31 A4.5,4.5 0 0 1 41.5,26.5 L41.5,21 A4.5,4.5 0 0 1 46,16.5 Z" />
+        android:fillColor="#F0ECE4"
+        android:pathData="M45,21 A9,9 0 0 1 63,21 L63,25 A9,9 0 0 1 45,25 Z" />
     <!-- 下表带 -->
     <path
-        android:fillColor="#FFFFFF"
-        android:pathData="M46,77 L62,77 A4.5,4.5 0 0 1 66.5,81.5 L66.5,87 A4.5,4.5 0 0 1 62,91.5 L46,91.5 A4.5,4.5 0 0 1 41.5,87 L41.5,81.5 A4.5,4.5 0 0 1 46,77 Z" />
+        android:fillColor="#F0ECE4"
+        android:pathData="M45,83 A9,9 0 0 1 63,83 L63,87 A9,9 0 0 1 45,87 Z" />
 
-    <!-- 表体 -->
+    <!-- 表壳 -->
     <path
-        android:fillColor="#FFFFFF"
-        android:pathData="M35,29 L73,29 A11,11 0 0 1 84,40 L84,68 A11,11 0 0 1 73,79 L35,79 A11,11 0 0 1 24,68 L24,40 A11,11 0 0 1 35,29 Z" />
-    <!-- 表体内衬 -->
-    <path
-        android:fillColor="#E8EEFA"
-        android:pathData="M36,30 L72,30 A10,10 0 0 1 82,40 L82,68 A10,10 0 0 1 72,78 L36,78 A10,10 0 0 1 26,68 L26,40 A10,10 0 0 1 36,30 Z" />
+        android:fillColor="#F0ECE4"
+        android:pathData="M46,24 L62,24 A16,16 0 0 1 78,40 L78,68 A16,16 0 0 1 62,84 L46,84 A16,16 0 0 1 30,68 L30,40 A16,16 0 0 1 46,24 Z" />
 
     <!-- 表冠 -->
     <path
-        android:fillColor="#FFFFFF"
-        android:pathData="M83.5,49.5 L87.2,49.5 A1.6,1.6 0 0 1 88.8,51.1 L88.8,56.9 A1.6,1.6 0 0 1 87.2,58.5 L83.5,58.5 Z" />
-
-    <!-- 表盘 -->
-    <path
-        android:fillColor="#0C1234"
-        android:pathData="M35,34.5 L73,34.5 A7,7 0 0 1 80,41.5 L80,66.5 A7,7 0 0 1 73,73.5 L35,73.5 A7,7 0 0 1 28,66.5 L28,41.5 A7,7 0 0 1 35,34.5 Z" />
+        android:fillColor="#F0ECE4"
+        android:pathData="M78,48 L81,48 A2,2 0 0 1 83,50 L83,58 A2,2 0 0 1 81,60 L78,60 Z" />
 
     <!-- 进度弧底环 -->
     <path
-        android:strokeColor="#283C6E"
-        android:strokeWidth="3.4"
+        android:strokeColor="#D6CFC2"
+        android:strokeWidth="2.6"
         android:fillColor="#00000000"
-        android:pathData="M54,42.8 A11.2,11.2 0 1 1 53.9,42.8" />
+        android:pathData="M54,41.5 A12.5,12.5 0 1 1 53.9,41.5" />
     <!-- 进度弧 65% -->
     <path
-        android:strokeColor="#40E0FF"
-        android:strokeWidth="3.4"
+        android:strokeColor="#C49B88"
+        android:strokeWidth="2.6"
         android:strokeLineCap="round"
         android:fillColor="#00000000"
-        android:pathData="M54,42.8 A11.2,11.2 0 1 1 43.3,60.9" />
+        android:pathData="M54,41.5 A12.5,12.5 0 1 1 43.9,61.3" />
 
-    <!-- 指针 -->
+    <!-- 中心点 -->
     <path
-        android:strokeColor="#FFFFFF"
-        android:strokeWidth="2.2"
-        android:strokeLineCap="round"
-        android:fillColor="#00000000"
-        android:pathData="M54,54 L54,46.8" />
-    <path
-        android:strokeColor="#FFFFFF"
-        android:strokeWidth="1.8"
-        android:strokeLineCap="round"
-        android:fillColor="#00000000"
-        android:pathData="M54,54 L59.2,56.8" />
-    <path android:fillColor="#FFFFFF" android:pathData="M52.6,54 A1.4,1.4 0 1 1 55.4,54 A1.4,1.4 0 1 1 52.6,54" />
+        android:fillColor="#B7A899"
+        android:pathData="M52.75,54 A1.25,1.25 0 1 1 55.25,54 A1.25,1.25 0 1 1 52.75,54" />
 </vector>
