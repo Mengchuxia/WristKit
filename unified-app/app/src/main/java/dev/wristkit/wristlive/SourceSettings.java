@@ -285,6 +285,7 @@ public final class SourceSettings extends ContentProvider {
             "com.sankuai.meituan.takeoutnew",
             "me.ele",
             "com.taobao.taobao",
+            "com.taobao.litetao",
             "com.jingdong.app.mall",
             "com.sdu.didi.psnger",
             "com.autonavi.minimap",
@@ -298,8 +299,10 @@ public final class SourceSettings extends ContentProvider {
     private static final String[] ORIGINAL_LABELS = {
             "美团",
             "美团外卖",
-            "饿了么",
+            // me.ele 已由饿了么更名「淘宝闪购」（上海拉扎斯，2025），保持包名兼容。
+            "淘宝闪购",
             "淘宝",
+            "淘宝特价版",
             "京东",
             "滴滴出行",
             "高德地图",
