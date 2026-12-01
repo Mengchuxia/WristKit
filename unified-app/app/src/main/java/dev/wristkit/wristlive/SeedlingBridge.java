@@ -39,6 +39,8 @@ public final class SeedlingBridge {
     /** 卡片数据广播（SystemUI → 华为运动健康:DaemonService）。 */
     public static final String ACTION_CARD = "dev.wristkit.FLUID_CARD";
     public static final String EXTRA_CARD = "card";
+    /** 重同步广播（宿主 → SystemUI）：宿主接收器就绪后要求所有探针重发快照。 */
+    public static final String ACTION_RESYNC = "dev.wristkit.FLUID_RESYNC";
 
     /** 同一张卡的更新节流：流体云在倒计时期间会高频回调。 */
     private static final long UPDATE_GAP_MS = 250L;
@@ -46,9 +48,11 @@ public final class SeedlingBridge {
     private static final int MAX_PAYLOAD = 48 * 1024;
 
     private static final Map<String, Long> lastSent = new HashMap<>();
-    /** 已在探针里的根视图，避免重复起探针。 */
-    private static final Map<android.view.View, Boolean> probing =
+    /** 已在探针里的根视图 → 探针实例，避免重复起探针、供重同步遍历。 */
+    private static final Map<android.view.View, Probe> probing =
             java.util.Collections.synchronizedMap(new java.util.WeakHashMap<>());
+    /** 重同步接收器只注册一次。 */
+    private static boolean resyncRegistered;
     /** 纯数字 serviceId 判定，预编译避免每帧重新编译正则。 */
     private static final java.util.regex.Pattern DIGITS =
             java.util.regex.Pattern.compile("\\d{6,}");
@@ -58,8 +62,13 @@ public final class SeedlingBridge {
     /** tag 类 → getServiceId 方法，避免每张卡都重新查找。 */
     private static final Map<Class<?>, Method> methodCache =
             java.util.Collections.synchronizedMap(new java.util.WeakHashMap<>());
+    /** getProgress/getMax 方法可用性缓存（key=view class）。 */
+    private static final Map<Class<?>, Boolean> progressMethodCache =
+            java.util.Collections.synchronizedMap(new java.util.WeakHashMap<>());
     /** 采样日志默认关闭：倒计时期间每秒一条 Log.i 在 SystemUI 里是实打实的开销。 */
     private static final boolean DEBUG = Log.isLoggable(TAG, Log.DEBUG);
+    /** ULE 卡片渲染容器类名（ColorOS 16 实测）。 */
+    private static final String ULE_VIEW = "com.oplus.ule.lite.sc";
 
     private SeedlingBridge() {}
 
@@ -79,6 +88,7 @@ public final class SeedlingBridge {
             // 数据层只读探针：只在显式开启时安装（SystemUI 常驻进程，默认零开销）。
             if (DebugSwitches.probes()) {
                 try {
+                    installDataUtilsProbe(module, loader);
                     SeedlingDataProbe.install(module, loader);
                 } catch (Throwable error) {
                     Log.w(TAG, "data probe unavailable", error);
@@ -89,6 +99,144 @@ public final class SeedlingBridge {
         } catch (Throwable error) {
             LinkageDiagnostics.failure("FLUID_BRIDGE_FAILED", error);
             Log.w(TAG, "ColorOS fluid card bridge unavailable", error);
+        }
+    }
+
+    /**
+     * DataUtils 解码探针：截获 PantaCard 解码后的 JSON 内容。
+     *
+     * <p>实测发现 {@code DataUtils.parseOptions} 输出可读 JSON（optionsObject），
+     * 说明 {@code yyy#} 编码在管线内部被解码成 JSON。但 {@code SeedlingUIData}
+     * 的 title/des/extraData 字段全空——内容 JSON 传给了 ULE 渲染引擎。
+     *
+     * <p>策略：hook {@code Log.println(int,String,String)}（所有 Log.x(tag,msg) 的
+     * 底层漏斗），当 tag 含 "DataUtils" 时从调用栈反查真实类名。拿到类名后
+     * hook 其 parse 方法截获解码 JSON——目标结构为 OPPO「意图共享数据结构」
+     * （IntelligentIntent）：entityName/primary.title/secondaryData.progress/nodeLabels。
+     */
+    private static void installDataUtilsProbe(XposedInterface module, ClassLoader loader) {
+        // PantaCard SDK 是独立插件，类名不在 SystemUI APK 里（静态搜不到）。
+        // hook Log.println 漏斗反查调用者类名。
+        try {
+            Class<?> logClass = Class.forName("android.util.Log", false, loader);
+            // Log.d(tag,msg) → println(LOG_ID_MAIN, DEBUG, tag, msg) → println_native
+            // 3 参 println(priority, tag, msg) 是公开漏斗，2 参 d/i/w/e 都汇入它。
+            Method println = logClass.getDeclaredMethod(
+                    "println", int.class, String.class, String.class);
+            module.hook(println)
+                    .setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
+                    .intercept(chain -> {
+                        Object result = chain.proceed();
+                        try {
+                            String tag = (String) chain.getArg(1);
+                            String msg = (String) chain.getArg(2);
+                            if (tag != null && (tag.contains("DataUtils") || tag.contains("CardManagerProxy"))) {
+                                boolean interesting = tag.contains("DataUtils")
+                                        || (msg != null && msg.contains("received data"));
+                                if (interesting) {
+                                    StackTraceElement[] stack = Thread.currentThread().getStackTrace();
+                                    StringBuilder caller = new StringBuilder();
+                                    caller.append(" [tag=").append(tag).append(']');
+                                    for (int i = 0; i < Math.min(20, stack.length); i++) {
+                                        caller.append('\n').append("  #").append(i).append(' ')
+                                                .append(stack[i].getClassName()).append('.')
+                                                .append(stack[i].getMethodName());
+                                    }
+                                    Log.i(TAG, "DataUtils caller-trace:" + caller);
+                                }
+                            }
+                        } catch (Throwable ignored) {
+                        }
+                        return result;
+                    });
+            Log.i(TAG, "DataUtils caller-tracer ready (Log.println)");
+        } catch (Throwable error) {
+            Log.w(TAG, "DataUtils caller-tracer unavailable", error);
+        }
+
+        // ClientProxyImpl 在 PantaCard 插件 ClassLoader 里（SystemUI loader 找不到）。
+        // hook ClassLoader.loadClass 发现它，加载时自动挂方法探针。
+        try {
+            Method loadClass = ClassLoader.class.getDeclaredMethod("loadClass", String.class);
+            module.hook(loadClass)
+                    .setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
+                    .intercept(chain -> {
+                        String name = (String) chain.getArg(0);
+                        Object result = chain.proceed();
+                        try {
+                            if (name != null && name.equals("com.oplus.channel.server.ClientProxyImpl")
+                                    && result instanceof Class) {
+                                Class<?> cls = (Class<?>) result;
+                                Log.i(TAG, "Found ClientProxyImpl in " + cls.getClassLoader());
+                                int hooked = 0;
+                                for (Method m : cls.getDeclaredMethods()) {
+                                    module.hook(m)
+                                            .setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
+                                            .intercept(c2 -> {
+                                                Object r2 = c2.proceed();
+                                                try {
+                                                    StringBuilder sb = new StringBuilder();
+                                                    sb.append("CP.").append(m.getName()).append('(');
+                                                    for (int i = 0; i < m.getParameterCount(); i++) {
+                                                        if (i > 0) sb.append(',');
+                                                        Object arg = c2.getArg(i);
+                                                        String s;
+                                                        if (arg instanceof byte[]) {
+                                                            byte[] bytes = (byte[]) arg;
+                                                            s = "bytes[" + bytes.length + "]=\""
+                                                                    + new String(bytes, java.nio.charset.StandardCharsets.UTF_8)
+                                                                    .replace('\n', ' ').replace('\r', ' ') + "\"";
+                                                            if (s.length() > 600) s = s.substring(0, 600) + "...";
+                                                        } else {
+                                                            s = String.valueOf(arg);
+                                                            if (s.length() > 500) s = s.substring(0, 500) + "...";
+                                                        }
+                                                        sb.append(s);
+                                                    }
+                                                    sb.append(')');
+                                                    Log.i(TAG, "ClientProxy: " + sb);
+                                                } catch (Throwable ignored) {
+                                                }
+                                                return r2;
+                                            });
+                                    hooked++;
+                                }
+                                Log.i(TAG, "ClientProxyImpl hooked (" + hooked + " methods)");
+                            }
+                        } catch (Throwable ignored) {
+                        }
+                        return result;
+                    });
+            Log.i(TAG, "ClientProxyImpl discovery hook ready");
+        } catch (Throwable error) {
+            Log.w(TAG, "ClientProxyImpl discovery unavailable", error);
+        }
+
+        // hook JSONObject.getString(String)，按 key 过滤 IntelligentIntent 字段，
+        // 命中时 dump 整个 JSON——这就是 yyy# 解码后的内容结构。
+        try {
+            Class<?> jsonObject = Class.forName("org.json.JSONObject", false, loader);
+            Method getString = jsonObject.getDeclaredMethod("getString", String.class);
+            module.hook(getString)
+                    .setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
+                    .intercept(chain -> {
+                        Object result = chain.proceed();
+                        try {
+                            String key = (String) chain.getArg(0);
+                            if (key != null && key.length() > 0) {
+                                // 只记非系统 key（跳过 android./java. 内部调用）
+                                if (!key.startsWith("android") && !key.startsWith("java")
+                                        && !key.startsWith("com.android")) {
+                                    Log.i(TAG, "JSON.getString(" + key + ")=" + result);
+                                }
+                            }
+                        } catch (Throwable ignored) {
+                        }
+                        return result;
+                    });
+            Log.i(TAG, "JSONObject filter hook ready");
+        } catch (Throwable error) {
+            Log.w(TAG, "JSONObject filter hook unavailable", error);
         }
     }
 
@@ -109,7 +257,7 @@ public final class SeedlingBridge {
                             if (self instanceof android.view.View) {
                                 android.view.View view = (android.view.View) self;
                                 String name = view.getClass().getName();
-                                if (name.equals("com.oplus.ule.lite.sc")) probeTree(view, name);
+                                if (name.equals(ULE_VIEW)) probeTree(view, name);
                             }
                         } catch (Throwable ignored) {
                             // 探针失败绝不影响 SystemUI。
@@ -117,18 +265,75 @@ public final class SeedlingBridge {
                         return result;
                     });
             Log.i(TAG, "ULE view probe ready");
+            // 补漏扫描：挂钩只拦「之后」的挂窗事件。模块更新后 SystemUI 未重启、
+            // 或插件类晚于挂钩加载时，已挂窗的 ULE 视图会永远采不到（实测京东卡
+            // 就这样整张漏掉）。启动后两次扫描 + 每 5 分钟兜底，把存量视图补挂上。
+            android.os.Handler handler = new android.os.Handler(android.os.Looper.getMainLooper());
+            handler.postDelayed(SeedlingBridge::sweepUnprobed, 3_000L);
+            handler.postDelayed(SeedlingBridge::sweepUnprobed, 30_000L);
+            Runnable repeat = new Runnable() {
+                @Override public void run() {
+                    sweepUnprobed();
+                    handler.postDelayed(this, 300_000L);
+                }
+            };
+            handler.postDelayed(repeat, 300_000L);
         } catch (Throwable error) {
             Log.w(TAG, "ULE view probe unavailable", error);
         }
     }
 
+    /**
+     * 扫描当前所有挂窗视图，给尚未入探针的 ULE 卡片补挂采样。
+     *
+     * <p>通过 {@code WindowManagerGlobal.mViews} 拿根视图再逐层下钻，
+     * 类名匹配即可，不依赖插件内部类是否加载。失败静默——补漏是兜底，
+     * 主通路仍是 {@code onAttachedToWindow} 钩子。
+     */
+    private static void sweepUnprobed() {
+        try {
+            Class<?> wmg = Class.forName("android.view.WindowManagerGlobal");
+            Object global = wmg.getMethod("getInstance").invoke(null);
+            java.lang.reflect.Field field = wmg.getDeclaredField("mViews");
+            field.setAccessible(true);
+            Object raw = field.get(global);
+            if (!(raw instanceof java.util.List)) return;
+            for (Object item : (java.util.List<?>) raw) {
+                if (item instanceof android.view.View) {
+                    collectUle((android.view.View) item, 0);
+                }
+            }
+        } catch (Throwable ignored) {
+            // 补漏失败不影响主通路。
+        }
+    }
+
+    private static void collectUle(android.view.View view, int depth) {
+        if (view == null || depth > 24) return;
+        try {
+            if (ULE_VIEW.equals(view.getClass().getName())) probeTree(view, ULE_VIEW);
+            if (view instanceof android.view.ViewGroup) {
+                android.view.ViewGroup group = (android.view.ViewGroup) view;
+                for (int i = 0; i < group.getChildCount(); i++) {
+                    collectUle(group.getChildAt(i), depth + 1);
+                }
+            }
+        } catch (Throwable ignored) {
+            // 单节点失败不中断整棵树。
+        }
+    }
+
     private static void probeTree(android.view.View root, String className) {
         try {
-            if (probing.put(root, Boolean.TRUE) != null) return;
-            android.content.Context context = root.getContext();
-            // serviceId 挂在容器根上、整张卡生命周期内不变，采到一次就够了。
-            String serviceId = findServiceId(root);
-            Probe probe = new Probe(root, className, serviceId, context);
+            Probe probe;
+            synchronized (probing) {
+                if (probing.containsKey(root)) return;
+                // serviceId 挂在容器根上、整张卡生命周期内不变，采到一次就够了。
+                String serviceId = findServiceId(root);
+                probe = new Probe(root, className, serviceId, root.getContext());
+                probing.put(root, probe);
+            }
+            registerResync(root.getContext());
             // 事件驱动采样：ULE 每次让卡片重绘（文本变化、倒计时跳秒、进度刷新）
             // 都会走 OnPreDrawListener。静止的卡片不重绘就完全不耗 CPU，
             // 取代旧的「每 1 秒 postDelayed 无条件遍历」。采样仍有一个最小间隔
@@ -142,6 +347,32 @@ public final class SeedlingBridge {
             root.postDelayed(probe, 400L);
         } catch (Throwable ignored) {
             // 忽略。
+        }
+    }
+
+    /**
+     * 注册重同步接收器：宿主的接收器注册好之后会广播一次，
+     * 所有在册探针立刻重发当前快照。防止「文本没变不再播」的首发
+     * 撞上宿主重启窗口而永久丢失（实测宿主 10 分钟内重启 3 次）。
+     */
+    private static void registerResync(android.content.Context context) {
+        if (resyncRegistered || context == null) return;
+        resyncRegistered = true;
+        try {
+            context.getApplicationContext().registerReceiver(
+                    new android.content.BroadcastReceiver() {
+                        @Override public void onReceive(android.content.Context c, android.content.Intent i) {
+                            synchronized (probing) {
+                                for (Probe probe : probing.values()) probe.resend();
+                            }
+                        }
+                    },
+                    new android.content.IntentFilter(ACTION_RESYNC),
+                    android.content.Context.RECEIVER_EXPORTED);
+            Log.i(TAG, "resync receiver ready");
+        } catch (Throwable error) {
+            resyncRegistered = false;
+            Log.w(TAG, "resync receiver unavailable", error);
         }
     }
 
@@ -183,6 +414,19 @@ public final class SeedlingBridge {
         /** 首帧兜底采样（postDelayed 400ms）。 */
         @Override
         public void run() {
+            sample();
+        }
+
+        /**
+         * 重同步：强制把当前快照再播一次。
+         *
+         * <p>清掉去重状态后立刻采样——宿主接收器刚就绪时正需要这一发，
+         * 不能等下一次文本变化（静止卡片可能永远不变）。
+         */
+        void resend() {
+            lastTree = "";
+            lastProgress = -1;
+            lastSampleAt = 0L;
             sample();
         }
 
@@ -310,41 +554,22 @@ public final class SeedlingBridge {
     }
 
     /**
-     * 采样卡片里的进度条（ColorOS 流体云用 ProgressBar 画进度，不在 TextView 里）。
+     * 采样卡片里的进度条。
      *
-     * <p>按类名匹配而不是 {@code instanceof ProgressBar}——ULE 引擎的进度条
-     * 可能是自绘子类或包装控件，类名含 "ProgressBar"/"Progress" 即认，
-     * 读 {@code getProgress()/getMax()} 换算百分比；max 不合法时试着读字段。
+     * <p>三层策略：
+     * <ol>
+     *   <li>标准 ProgressBar / SeekBar 直接读；</li>
+     *   <li>类名含 Progress/SeekBar/Step/Track 的自绘控件走反射；</li>
+     *   <li>兜底：任何有 getProgress/getMax 方法的可见控件都试一遍
+     *       （ULE 自绘步进器类名不含 Progress 也能采到）。</li>
+     * </ol>
      * 找不到返回 -1。
      */
     private static int collectProgress(android.view.View view, int depth) {
-        if (view == null || depth > 12) return -1;
+        if (view == null || depth > 16) return -1;
         if (view.getVisibility() == android.view.View.VISIBLE) {
-            String name = view.getClass().getSimpleName();
-            if (name.contains("Progress") && !name.contains("Text")) {
-                try {
-                    int max = 0;
-                    int cur = 0;
-                    if (view instanceof android.widget.ProgressBar) {
-                        android.widget.ProgressBar bar = (android.widget.ProgressBar) view;
-                        max = bar.getMax();
-                        cur = bar.getProgress();
-                    } else {
-                        java.lang.reflect.Method getMax = view.getClass().getMethod("getMax");
-                        java.lang.reflect.Method getProgress = view.getClass().getMethod("getProgress");
-                        Object m = getMax.invoke(view);
-                        Object c = getProgress.invoke(view);
-                        if (m instanceof Integer) max = (Integer) m;
-                        if (c instanceof Integer) cur = (Integer) c;
-                    }
-                    if (max > 0) {
-                        int percent = (int) Math.round(cur * 100.0 / max);
-                        return Math.max(0, Math.min(100, percent));
-                    }
-                } catch (Throwable ignored) {
-                    // 自绘控件没有 getProgress 就跳过。
-                }
-            }
+            int result = readProgressValue(view);
+            if (result >= 0) return result;
         }
         if (view instanceof android.view.ViewGroup) {
             android.view.ViewGroup group = (android.view.ViewGroup) view;
@@ -352,6 +577,58 @@ public final class SeedlingBridge {
                 int found = collectProgress(group.getChildAt(i), depth + 1);
                 if (found >= 0) return found;
             }
+        }
+        return -1;
+    }
+
+    /** 从单个 View 读进度百分比（0-100）；读不到返回 -1。 */
+    private static int readProgressValue(android.view.View view) {
+        // 标准 ProgressBar / SeekBar 快速路径。
+        if (view instanceof android.widget.ProgressBar) {
+            android.widget.ProgressBar bar = (android.widget.ProgressBar) view;
+            int max = bar.getMax();
+            if (max > 0) {
+                int percent = (int) Math.round(bar.getProgress() * 100.0 / max);
+                return Math.max(0, Math.min(100, percent));
+            }
+            return -1;
+        }
+        // 其它控件：先用类名快速筛选，再试反射。
+        String name = view.getClass().getSimpleName();
+        boolean nameHint = name.contains("Progress") || name.contains("SeekBar")
+                || name.contains("Step") || name.contains("Track")
+                || name.contains("Bar") || name.contains("Indicator");
+        if (!nameHint) {
+            // 不在类名白名单里——用缓存判断这个类有没有 getProgress/getMax。
+            Class<?> cls = view.getClass();
+            Boolean has = progressMethodCache.get(cls);
+            if (has == null) {
+                try {
+                    cls.getMethod("getProgress");
+                    cls.getMethod("getMax");
+                    has = true;
+                } catch (Throwable ignored) {
+                    has = false;
+                }
+                progressMethodCache.put(cls, has);
+            }
+            if (!has) return -1;
+        }
+        try {
+            java.lang.reflect.Method getMax = view.getClass().getMethod("getMax");
+            java.lang.reflect.Method getProgress = view.getClass().getMethod("getProgress");
+            Object m = getMax.invoke(view);
+            Object c = getProgress.invoke(view);
+            if (m instanceof Integer && c instanceof Integer) {
+                int max = (Integer) m;
+                int cur = (Integer) c;
+                if (max > 0) {
+                    int percent = (int) Math.round(cur * 100.0 / max);
+                    return Math.max(0, Math.min(100, percent));
+                }
+            }
+        } catch (Throwable ignored) {
+            // 自绘控件没有 getProgress 就跳过。
         }
         return -1;
     }
@@ -448,6 +725,17 @@ public final class SeedlingBridge {
             if (!value.widget.isEmpty()) payload.put("widget", clip(value.widget));
             if (!value.extra.isEmpty()) payload.put("extra", clip(value.extra));
             if (data != null && !data.isEmpty()) payload.put("data", clip(bundleText(data)));
+
+            // 数据层诊断：dump extraData/widgetCode 原始内容，确认是否可解析 JSON。
+            Log.i(TAG, "cardData event=" + event + " sid=" + value.serviceId
+                    + " client=" + value.client
+                    + " widget=[" + value.widget + "]"
+                    + " extraLen=" + value.extra.length()
+                    + " extra=" + (value.extra.length() > 4000
+                            ? value.extra.substring(0, 4000) + "..." : value.extra));
+            if (data != null && !data.isEmpty()) {
+                Log.i(TAG, "cardBundle sid=" + value.serviceId + " " + bundleText(data));
+            }
 
             String json = payload.toString();
             Log.i(TAG, "card " + event + " service=" + value.serviceId

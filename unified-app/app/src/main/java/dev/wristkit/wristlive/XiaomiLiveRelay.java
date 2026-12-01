@@ -987,6 +987,7 @@ final class XiaomiLiveRelay {
         String title = parts.get(0);
         String body = parts.size() > 1 ? parts.get(1) : "";
         if (progress < 0) progress = mediaProgress;
+        if (progress < 0) progress = estimateStepProgress(raw);
         String signature = new org.json.JSONArray()
                 .put(title).put(body).put(title).put(body).put(progress).toString();
         if (signature.equals(entry.lastSignature)) return;
@@ -1513,6 +1514,35 @@ final class XiaomiLiveRelay {
             // extras 解析失败按无标记处理。
         }
         return false;
+    }
+
+    /**
+     * 从步骤条文本估算进度百分比。
+     *
+     * <p>京东/美团等配送卡的步进器（接单→取货→送达）在 ULE 里是自绘控件，
+     * 不是标准 ProgressBar，{@code collectProgress} 采不到。退而求其次，
+     * 从步骤标签和当前状态文案推断百分比。
+     *
+     * <p>已知模式：3 步配送（接单/取货/送达）+ 状态文案定位当前阶段。
+     */
+    private static int estimateStepProgress(String raw) {
+        if (raw == null || raw.isEmpty()) return -1;
+        // 只处理有 3 步配送标签的卡片（接单|取货|送达 或类似变体）。
+        boolean hasStep1 = raw.contains("接单");
+        boolean hasStep2 = raw.contains("取货") || raw.contains("出餐") || raw.contains("出库");
+        boolean hasStep3 = raw.contains("送达") || raw.contains("收货");
+        if (!hasStep1 || !hasStep2 || !hasStep3) return -1;
+        // 用当前状态文案定位阶段。
+        if (raw.contains("已送达") || raw.contains("已收货") || raw.contains("确认收货")) return 100;
+        if (raw.contains("正在送货") || raw.contains("配送中") || raw.contains("派送中")
+                || raw.contains("正在派送") || raw.contains("骑手")) return 65;
+        if (raw.contains("已取") || raw.contains("已出餐") || raw.contains("已出库")
+                || raw.contains("已取货") || raw.contains("拣货完成")) return 45;
+        if (raw.contains("待取") || raw.contains("待配送") || raw.contains("备货中")
+                || raw.contains("商家正在备货") || raw.contains("骑手正在取货")) return 25;
+        if (raw.contains("已接单") || raw.contains("商家已接单") || raw.contains("等待商家")) return 10;
+        // 有步骤标签但没有状态文案——给个 30% 占位让手表至少走进度模板。
+        return 30;
     }
 
     private static String withProgress(String text, int progress, int limit) {

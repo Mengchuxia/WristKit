@@ -45,6 +45,7 @@ public final class WristLiveBridge extends XposedModule {
     private ContentObserver settingsObserver;
     private BroadcastReceiver configReceiver;
     private BroadcastReceiver fluidReceiver;
+    private Context appContext;
     private NotificationListenerService currentListener;
     private final Runnable replay = () -> replayNotifications();
     private XiaomiLiveRelay relay;
@@ -123,26 +124,8 @@ public final class WristLiveBridge extends XposedModule {
                         Log.w(TAG, "Could not register config receiver", error);
                     }
                     // ColorOS：SystemUI 的 Seedling 通道把流体云的真实内容（标题、倒计时、
-                    // 进度）广播回来，通知侧只有 op_fluid_serviceId。两条链路按 serviceId 汇合。
-                    fluidReceiver = new BroadcastReceiver() {
-                        @Override public void onReceive(Context context, Intent intent) {
-                            if (intent == null || relay == null) return;
-                            String json = intent.getStringExtra(SeedlingBridge.EXTRA_CARD);
-                            if (json == null || json.isEmpty()) return;
-                            try {
-                                relay.applySeedling(json);
-                            } catch (RuntimeException error) {
-                                Log.w(TAG, "Could not apply fluid card", error);
-                            }
-                        }
-                    };
-                    try {
-                        currentListener.registerReceiver(fluidReceiver,
-                                new IntentFilter(SeedlingBridge.ACTION_CARD),
-                                Context.RECEIVER_EXPORTED);
-                    } catch (RuntimeException error) {
-                        Log.w(TAG, "Could not register fluid card receiver", error);
-                    }
+                    // 进度）广播回来。fluidReceiver 在 installDaemonRelay 末尾用应用
+                    // Context 注册，不依赖 onListenerConnected 钩子时序。
                     // The notification listener can bind before the paired-device service.
                     main.postDelayed(replay, 7_000L);
                     return result;
@@ -191,6 +174,59 @@ public final class WristLiveBridge extends XposedModule {
         }
         LinkageDiagnostics.mark("LIVE_READY");
         Log.i(TAG, "Notification bridge listening for live-window sources");
+
+        // fluidReceiver 用应用 Context 注册（不依赖 onListenerConnected 钩子时序）。
+        // SystemUI 的 Seedling 通道把流体云真实内容广播回来，按 serviceId 汇合。
+        registerFluidReceiver();
+    }
+
+    private void registerFluidReceiver() {
+        registerFluidReceiver(0);
+    }
+
+    private void registerFluidReceiver(int attempt) {
+        if (fluidReceiver != null) return; // 已注册
+        try {
+            Class<?> activityThread = Class.forName("android.app.ActivityThread");
+            Object app = activityThread.getMethod("currentApplication").invoke(null);
+            if (attempt == 0) Log.i(TAG, "Resync: currentApplication=" + app);
+            if (app instanceof Context) {
+                appContext = ((Context) app).getApplicationContext();
+                fluidReceiver = new BroadcastReceiver() {
+                    @Override public void onReceive(Context context, Intent intent) {
+                        if (intent == null || relay == null) return;
+                        String json = intent.getStringExtra(SeedlingBridge.EXTRA_CARD);
+                        if (json == null || json.isEmpty()) return;
+                        try {
+                            relay.applySeedling(json);
+                        } catch (RuntimeException error) {
+                            Log.w(TAG, "Could not apply fluid card", error);
+                        }
+                    }
+                };
+                appContext.registerReceiver(fluidReceiver,
+                        new IntentFilter(SeedlingBridge.ACTION_CARD),
+                        Context.RECEIVER_EXPORTED);
+                Log.i(TAG, "Resync: fluid receiver registered (attempt " + attempt + ")");
+                // 接收器就绪，通知 SystemUI 侧所有探针重发当前快照。
+                // 首发广播如果撞上宿主重启窗口就永久丢了（探针只在文本变化时才播），
+                // 这一发补上——静止卡片也能在宿主就绪后立刻推表。
+                appContext.sendBroadcast(new Intent(SeedlingBridge.ACTION_RESYNC)
+                        .setPackage("com.android.systemui"));
+                Log.i(TAG, "Resync: broadcast sent to SystemUI");
+            } else {
+                // Application 还没建好。指数退避重试，最多 10 次。
+                if (attempt < 10) {
+                    long delay = Math.min(300L << attempt, 10_000L);
+                    if (attempt <= 3) Log.i(TAG, "Resync: app not ready, retry #" + (attempt + 1) + " in " + delay + "ms");
+                    main.postDelayed(() -> registerFluidReceiver(attempt + 1), delay);
+                } else {
+                    Log.w(TAG, "Resync: app never became available");
+                }
+            }
+        } catch (Throwable error) {
+            Log.w(TAG, "Resync: register fluid receiver failed (attempt " + attempt + ")", error);
+        }
     }
 
     private void replayNotifications() {
@@ -227,11 +263,11 @@ public final class WristLiveBridge extends XposedModule {
                 // 未注册成功时注销会抛 IllegalArgumentException，忽略。
             }
         }
-        if (currentListener != null && fluidReceiver != null) {
+        if (appContext != null && fluidReceiver != null) {
             try {
-                currentListener.unregisterReceiver(fluidReceiver);
+                appContext.unregisterReceiver(fluidReceiver);
             } catch (RuntimeException ignored) {
-                // 同上。
+                // 未注册成功时注销会抛 IllegalArgumentException，忽略。
             }
         }
         currentListener = null;
