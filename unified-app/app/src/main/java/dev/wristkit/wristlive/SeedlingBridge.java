@@ -85,6 +85,9 @@ public final class SeedlingBridge {
             hookLifecycle(module, provider, card, reader, "onHide");
             hookLifecycle(module, provider, card, reader, "onDestroy");
             installViewProbe(module, loader);
+            // 结构化数据捕获（常驻，轻量）：hook PantanalUIData.getData() 拿解码后的
+            // ui_data JSON——所有卡片通用的内容层，字段一一映射到华为实况。
+            installDataCapture(module, loader);
             // 数据层只读探针：只在显式开启时安装（SystemUI 常驻进程，默认零开销）。
             if (DebugSwitches.probes()) {
                 try {
@@ -114,6 +117,153 @@ public final class SeedlingBridge {
      * hook 其 parse 方法截获解码 JSON——目标结构为 OPPO「意图共享数据结构」
      * （IntelligentIntent）：entityName/primary.title/secondaryData.progress/nodeLabels。
      */
+    /** 已挂探针的类名（loadClass 钩子会多次触发，防重复 hook）。 */
+    private static final java.util.Set<String> probedClasses =
+            java.util.Collections.synchronizedSet(new java.util.HashSet<>());
+
+    /**
+     * 结构化数据捕获（常驻轻量）。
+     *
+     * <p>解码链（实测）：{@code yyy#} 传输编码 → {@code UIDataProto.mergeFrom}
+     * (Protobuf Nano) → {@code data} 字段 = 明文 JSON {@code {options, ui_data}} →
+     * {@code PantanalUIData.getData()} 返回该 JSON。{@code ui_data} 是所有卡片通用
+     * 的结构化内容层（计时器的 timer_time/描述、配送卡的步骤/进度都在里面）。
+     *
+     * <p>只 hook {@code getData()} 一个方法，按内容哈希去重后把 {@code ui_data}
+     * 广播给宿主——字段级映射取代视图文本猜测。视图探针保留为兜底。
+     */
+    private static void installDataCapture(XposedInterface module, ClassLoader loader) {
+        try {
+            Method loadClass = ClassLoader.class.getDeclaredMethod("loadClass", String.class);
+            module.hook(loadClass)
+                    .setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
+                    .intercept(chain -> {
+                        String name = (String) chain.getArg(0);
+                        Object result = chain.proceed();
+                        try {
+                            if (result instanceof Class && "pantanal.app.bean.PantanalUIData".equals(name)) {
+                                Class<?> cls = (Class<?>) result;
+                                Method getData = cls.getDeclaredMethod("getData");
+                                module.hook(getData)
+                                        .setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
+                                        .intercept(c2 -> {
+                                            Object r2 = c2.proceed();
+                                            try {
+                                                if (r2 instanceof byte[] && ((byte[]) r2).length > 0) {
+                                                    publishUiData((byte[]) r2);
+                                                }
+                                            } catch (Throwable ignored) {
+                                            }
+                                            return r2;
+                                        });
+                                Log.i(TAG, "ui_data capture hooked");
+                            }
+                        } catch (Throwable ignored) {
+                        }
+                        return result;
+                    });
+            Log.i(TAG, "ui_data capture ready");
+        } catch (Throwable error) {
+            Log.w(TAG, "ui_data capture unavailable", error);
+        }
+    }
+
+    /** 每张卡的最后一次内容哈希（getData 每秒被调多次，只在内容变化时广播）。 */
+    private static final java.util.Map<String, Integer> lastDataHash =
+            java.util.Collections.synchronizedMap(new java.util.HashMap<>());
+
+    /** 解析 PantanalUIData.getData() 的 JSON，提取 ui_data 广播给宿主。 */
+    private static void publishUiData(byte[] raw) {
+        try {
+            String json = new String(raw, java.nio.charset.StandardCharsets.UTF_8);
+            int hash = json.hashCode();
+            JSONObject root = new JSONObject(json);
+            String cardKey = root.optString("card_unique_key");
+            if (cardKey.isEmpty()) return;
+            String serviceId = cardKey.contains("&") ? cardKey.substring(0, cardKey.indexOf('&')) : cardKey;
+            Integer last = lastDataHash.get(cardKey);
+            if (last != null && last == hash) return;
+            if (lastDataHash.size() > 64) lastDataHash.clear();
+            lastDataHash.put(cardKey, hash);
+            JSONObject uiData = root.optJSONObject("ui_data");
+            if (uiData == null) return;
+            Context context = currentAppContext();
+            if (context == null) return;
+            JSONObject payload = new JSONObject();
+            payload.put("event", "data");
+            payload.put("serviceId", serviceId);
+            payload.put("uiData", uiData.toString());
+            context.sendBroadcast(new Intent(ACTION_CARD)
+                    .setPackage(HOST)
+                    .putExtra(EXTRA_CARD, payload.toString()));
+            Log.i(TAG, "ui_data sid=" + serviceId + " keys=" + uiData.length());
+        } catch (Throwable ignored) {
+            // 解析失败不影响数据流。
+        }
+    }
+
+    /** SystemUI 进程的 Application Context（钩子回调里懒取）。 */
+    private static Context currentAppContext() {
+        try {
+            Class<?> activityThread = Class.forName("android.app.ActivityThread");
+            Object app = activityThread.getMethod("currentApplication").invoke(null);
+            if (app instanceof Context) return ((Context) app).getApplicationContext();
+        } catch (Throwable ignored) {
+        }
+        return null;
+    }
+
+    /** 描述 hook 参数/返回值：byte[] 转可读串，超长截断。 */
+    private static String describeArg(Object arg) {
+        if (arg == null) return "null";
+        if (arg instanceof byte[]) {
+            byte[] bytes = (byte[]) arg;
+            String s = new String(bytes, java.nio.charset.StandardCharsets.UTF_8)
+                    .replace('\n', ' ').replace('\r', ' ');
+            // 非可打印占比高时按 hex 预览（proto 二进制）
+            int printable = 0;
+            int limit = Math.min(bytes.length, 64);
+            for (int i = 0; i < limit; i++) {
+                byte b = bytes[i];
+                if (b >= 0x20 && b < 0x7f) printable++;
+            }
+            if (printable < limit / 2) {
+                StringBuilder hex = new StringBuilder("bytes[").append(bytes.length).append("] hex=");
+                for (int i = 0; i < Math.min(bytes.length, 48); i++) {
+                    hex.append(String.format("%02x", bytes[i]));
+                }
+                return hex.toString();
+            }
+            s = "bytes[" + bytes.length + "]=\"" + s + "\"";
+            return s.length() > 2500 ? s.substring(0, 2500) + "..." : s;
+        }
+        // proto nano / bean 实例：反射 dump 声明字段
+        if (arg.getClass().getName().startsWith("pantanal.")) {
+            StringBuilder sb = new StringBuilder(arg.getClass().getSimpleName()).append('{');
+            try {
+                java.lang.reflect.Field[] fields = arg.getClass().getDeclaredFields();
+                for (int i = 0; i < fields.length; i++) {
+                    java.lang.reflect.Field f = fields[i];
+                    if (java.lang.reflect.Modifier.isStatic(f.getModifiers())) continue;
+                    f.setAccessible(true);
+                    Object v = f.get(arg);
+                    if (i > 0) sb.append(", ");
+                    sb.append(f.getName()).append('=');
+                    String vs = describeArg(v);
+                    sb.append(vs.length() > 200 ? vs.substring(0, 200) + "..." : vs);
+                }
+            } catch (Throwable ignored) {
+                // 反射失败就退回 toString
+                return String.valueOf(arg);
+            }
+            sb.append('}');
+            String s = sb.toString();
+            return s.length() > 1500 ? s.substring(0, 1500) + "..." : s;
+        }
+        String s = String.valueOf(arg);
+        return s.length() > 500 ? s.substring(0, 500) + "..." : s;
+    }
+
     private static void installDataUtilsProbe(XposedInterface module, ClassLoader loader) {
         // PantaCard SDK 是独立插件，类名不在 SystemUI APK 里（静态搜不到）。
         // hook Log.println 漏斗反查调用者类名。
@@ -154,8 +304,11 @@ public final class SeedlingBridge {
             Log.w(TAG, "DataUtils caller-tracer unavailable", error);
         }
 
-        // ClientProxyImpl 在 PantaCard 插件 ClassLoader 里（SystemUI loader 找不到）。
-        // hook ClassLoader.loadClass 发现它，加载时自动挂方法探针。
+        // PantaCard 解码层目标类（都在插件 ClassLoader 里，SystemUI loader 找不到）。
+        // hook ClassLoader.loadClass 发现它们，加载时自动挂方法探针：
+        //   - ClientProxyImpl      数据通道入口（yyy# 原始载荷）
+        //   - UIDataProto          Protobuf Nano 解码器（parseFrom(byte[])）
+        //   - PantanalUIData       解码后的数据 bean（data 字段含结构化内容）
         try {
             Method loadClass = ClassLoader.class.getDeclaredMethod("loadClass", String.class);
             module.hook(loadClass)
@@ -164,52 +317,47 @@ public final class SeedlingBridge {
                         String name = (String) chain.getArg(0);
                         Object result = chain.proceed();
                         try {
-                            if (name != null && name.equals("com.oplus.channel.server.ClientProxyImpl")
-                                    && result instanceof Class) {
+                            if (result instanceof Class && name != null) {
                                 Class<?> cls = (Class<?>) result;
-                                Log.i(TAG, "Found ClientProxyImpl in " + cls.getClassLoader());
-                                int hooked = 0;
-                                for (Method m : cls.getDeclaredMethods()) {
-                                    module.hook(m)
-                                            .setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
-                                            .intercept(c2 -> {
-                                                Object r2 = c2.proceed();
-                                                try {
-                                                    StringBuilder sb = new StringBuilder();
-                                                    sb.append("CP.").append(m.getName()).append('(');
-                                                    for (int i = 0; i < m.getParameterCount(); i++) {
-                                                        if (i > 0) sb.append(',');
-                                                        Object arg = c2.getArg(i);
-                                                        String s;
-                                                        if (arg instanceof byte[]) {
-                                                            byte[] bytes = (byte[]) arg;
-                                                            s = "bytes[" + bytes.length + "]=\""
-                                                                    + new String(bytes, java.nio.charset.StandardCharsets.UTF_8)
-                                                                    .replace('\n', ' ').replace('\r', ' ') + "\"";
-                                                            if (s.length() > 600) s = s.substring(0, 600) + "...";
-                                                        } else {
-                                                            s = String.valueOf(arg);
-                                                            if (s.length() > 500) s = s.substring(0, 500) + "...";
+                                boolean target =
+                                        name.equals("com.oplus.channel.server.ClientProxyImpl")
+                                        || name.equals("pantanal.app.nano.UIDataProto")
+                                        || name.equals("pantanal.app.bean.PantanalUIData");
+                                if (target && !probedClasses.contains(name)) {
+                                    probedClasses.add(name);
+                                    Log.i(TAG, "Found " + name + " in " + cls.getClassLoader());
+                                    int hooked = 0;
+                                    for (Method m : cls.getDeclaredMethods()) {
+                                        module.hook(m)
+                                                .setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
+                                                .intercept(c2 -> {
+                                                    Object r2 = c2.proceed();
+                                                    try {
+                                                        StringBuilder sb = new StringBuilder();
+                                                        sb.append("DECODE.").append(cls.getSimpleName())
+                                                                .append('.').append(m.getName()).append('(');
+                                                        for (int i = 0; i < m.getParameterCount(); i++) {
+                                                            if (i > 0) sb.append(',');
+                                                            sb.append(describeArg(c2.getArg(i)));
                                                         }
-                                                        sb.append(s);
+                                                        sb.append(") -> ").append(describeArg(r2));
+                                                        Log.i(TAG, sb.toString());
+                                                    } catch (Throwable ignored) {
                                                     }
-                                                    sb.append(')');
-                                                    Log.i(TAG, "ClientProxy: " + sb);
-                                                } catch (Throwable ignored) {
-                                                }
-                                                return r2;
-                                            });
-                                    hooked++;
+                                                    return r2;
+                                                });
+                                        hooked++;
+                                    }
+                                    Log.i(TAG, name + " hooked (" + hooked + " methods)");
                                 }
-                                Log.i(TAG, "ClientProxyImpl hooked (" + hooked + " methods)");
                             }
                         } catch (Throwable ignored) {
                         }
                         return result;
                     });
-            Log.i(TAG, "ClientProxyImpl discovery hook ready");
+            Log.i(TAG, "Decode-layer discovery hook ready");
         } catch (Throwable error) {
-            Log.w(TAG, "ClientProxyImpl discovery unavailable", error);
+            Log.w(TAG, "Decode-layer discovery unavailable", error);
         }
 
         // hook JSONObject.getString(String)，按 key 过滤 IntelligentIntent 字段，

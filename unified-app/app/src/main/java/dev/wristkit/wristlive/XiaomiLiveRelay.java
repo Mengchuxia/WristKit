@@ -453,6 +453,17 @@ final class XiaomiLiveRelay {
                     card.optInt("progress", -1));
             return;
         }
+        if ("data".equals(card.optString("event"))) {
+            // 结构化 ui_data（PantanalUIData.getData() 解码产物）：字段级映射优先于
+            // 视图文本猜测。映射后拼成同样的文本/进度进 applyViewText，复用全部
+            // 建卡/匹配逻辑。
+            String uiData = card.optString("uiData");
+            String sid = card.optString("serviceId");
+            if (!uiData.isEmpty() && !sid.isEmpty()) {
+                applyUiData(sid, uiData);
+            }
+            return;
+        }
         if ("dsl".equals(card.optString("event"))) {
             // 应用侧 DSL 引擎的明文渲染树，语义最完整，优先用它。
             applyDsl(card.optString("packageName"), card.optString("dsl"));
@@ -605,6 +616,92 @@ final class XiaomiLiveRelay {
      * 形如 {@code 01:26|Start Timer Test|}。这里分离时间与标题，换算成截止时间，
      * 之后复用 {@link #scheduleFluidRefresh} 做秒级刷新。
      */
+    /**
+     * 结构化 ui_data → 标题/正文/进度，然后进 applyViewText 复用建卡逻辑。
+     *
+     * <p>ui_data 是 ULE 模板的绑定数据（计时器的 lc_timer_time/timer_description、
+     * 配送卡的步骤节点都在里面），字段名即语义，比视图文本猜测可靠得多。
+     * 模板引用值（{@code $t(...)}/{@code $r(...)}）不是内容，跳过。
+     */
+    private void applyUiData(String serviceId, String json) {
+        JSONObject ui;
+        try {
+            ui = new JSONObject(json);
+        } catch (JSONException | RuntimeException error) {
+            return;
+        }
+        String[] mapped = mapUiData(ui);
+        if (mapped == null) return;
+        String title = mapped[0];
+        String body = mapped[1];
+        int progress = Integer.parseInt(mapped[2]);
+        applyViewText(title + "|" + body, serviceId, progress);
+    }
+
+    /**
+     * ui_data 字段映射：返回 {title, body, progress}，无可映射内容返回 null。
+     *
+     * <p>规则（按优先级）：
+     * <ol>
+     *   <li>正文优先取 {@code lc_*}（实况胶囊展示字段——卡片最想让用户看到的读数）；
+     *   <li>标题取 description/title/name 类字段（lc_ 前缀优先），跳过模板引用值；
+     *   <li>进度取 progress/percent 数值（≤1 视为百分比小数），或 step/total 步进对；
+     *   <li>兜底：任何非模板、非纯数值字符串值。
+     * </ol>
+     */
+    private static String[] mapUiData(JSONObject ui) {
+        String title = null;
+        String lcTitle = null;
+        String body = null;
+        String lcBody = null;
+        int progress = -1;
+        java.util.Iterator<String> keys = ui.keys();
+        while (keys.hasNext()) {
+            String key = keys.next();
+            String value = ui.optString(key, null);
+            if (value == null || value.isEmpty()) continue;
+            // $t('...') / $r('...') 是模板引用，不是内容。
+            if (value.contains("$t(") || value.contains("$r(") || value.contains("$raw")) continue;
+            String lower = key.toLowerCase(java.util.Locale.ROOT);
+            boolean lc = lower.startsWith("lc_");
+            // 进度：progress/percent 数值
+            if (lower.contains("progress") || lower.contains("percent")) {
+                try {
+                    double n = Double.parseDouble(value.trim());
+                    if (n >= 0 && n <= 1.0) n *= 100;
+                    if (n >= 0 && n <= 100) progress = (int) Math.round(n);
+                } catch (NumberFormatException ignored) {
+                }
+                continue;
+            }
+            // 纯数值/时间读数不能当标题
+            boolean numeric = value.trim().matches("[\\d:.\\- ]+");
+            if (numeric) {
+                // lc_ 时间读数（lc_timer_time "01:28"）是正文/倒计时
+                if (lc && lcBody == null && value.matches(".*\\d.*")) lcBody = value;
+                else if (body == null && value.matches("\\d+:\\d+.*")) body = value;
+                continue;
+            }
+            // 标题类字段
+            if (lower.contains("desc") || lower.contains("title") || lower.contains("name")) {
+                if (lc && lcTitle == null) lcTitle = value;
+                else if (title == null) title = value;
+                continue;
+            }
+            // 正文类字段
+            if (body == null && (lower.contains("content") || lower.contains("status")
+                    || lower.contains("voice") || lower.contains("sub"))) {
+                body = value;
+            }
+        }
+        String resolvedTitle = lcTitle != null ? lcTitle : title;
+        String resolvedBody = lcBody != null ? lcBody : body;
+        if (resolvedTitle == null && resolvedBody == null) return null;
+        if (resolvedTitle == null) resolvedTitle = "计时";
+        return new String[]{resolvedTitle, resolvedBody == null ? "" : resolvedBody,
+                String.valueOf(progress)};
+    }
+
     private void applyViewText(String raw, String serviceId, int progress) {
         String[] parts = splitViewText(raw);
         if (parts == null) return;
@@ -983,9 +1080,10 @@ final class XiaomiLiveRelay {
             parts.add(item);
             if (parts.size() >= 2) break;
         }
-        if (parts.isEmpty()) return;
-        String title = parts.get(0);
-        String body = parts.size() > 1 ? parts.get(1) : "";
+        if (parts.isEmpty() && lastClock == null) return;
+        String title = parts.isEmpty() ? "计时" : parts.get(0);
+        // 单时钟（计时器 "01:28"）不是媒体双读数，就是正文/倒计时，保留为 body。
+        String body = parts.size() > 1 ? parts.get(1) : (lastClock != null ? lastClock : "");
         if (progress < 0) progress = mediaProgress;
         if (progress < 0) progress = estimateStepProgress(raw);
         String signature = new org.json.JSONArray()
