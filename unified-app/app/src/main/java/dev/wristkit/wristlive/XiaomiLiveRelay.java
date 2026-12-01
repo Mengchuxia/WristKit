@@ -4,6 +4,7 @@ import dev.wristkit.LinkageDiagnostics;
 
 import android.app.Notification;
 import android.content.Context;
+import android.content.Intent;
 import android.content.pm.PackageManager;
 import android.os.Build;
 import android.os.Handler;
@@ -459,6 +460,15 @@ final class XiaomiLiveRelay {
             // 建卡/匹配逻辑。
             String uiData = card.optString("uiData");
             String sid = card.optString("serviceId");
+            String pkg = card.optString("pkg");
+            if (!pkg.isEmpty()) {
+                // 场景代发卡（京东/美团/饿了么）没有通知、没有 SDK 标记，
+                // PM 扫不到、通知通路也收录不到。ui_data 的 options 带
+                // dataSourcePkgName（数据源头业务应用），第一次卡片出现
+                // 就是唯一发现时机——顺手入册 OBSERVED 并修正渲染卡归属。
+                learnRenderSource(sid, pkg);
+                markObserved(pkg);
+            }
             if (!uiData.isEmpty() && !sid.isEmpty()) {
                 applyUiData(sid, uiData);
             }
@@ -664,8 +674,12 @@ final class XiaomiLiveRelay {
             if (value.contains("$t(") || value.contains("$r(") || value.contains("$raw")) continue;
             String lower = key.toLowerCase(java.util.Locale.ROOT);
             boolean lc = lower.startsWith("lc_");
-            // 进度：progress/percent 数值
-            if (lower.contains("progress") || lower.contains("percent")) {
+            // 进度：progress/percent 数值（实测京东 progress=75.0、饿了么 currentProgress=100.0，
+            // 均为 0-100 浮点）。排除布尔开关类字段——isShowFluidProgress/isShowCardProgress
+            // 这类 0/1 标志也含 "progress"，不能当进度值读。
+            if ((lower.contains("progress") || lower.contains("percent"))
+                    && !lower.startsWith("is")
+                    && !lower.contains("show")) {
                 try {
                     double n = Double.parseDouble(value.trim());
                     if (n >= 0 && n <= 1.0) n *= 100;
@@ -949,6 +963,69 @@ final class XiaomiLiveRelay {
         if (serviceId == null || pkg == null || pkg.isEmpty()) return;
         if (RENDER_SOURCE.equals(pkg)) return;
         renderSourceMap.put(serviceId, pkg);
+    }
+
+    /**
+     * 场景代发卡的来源应用自动入册 OBSERVED。
+     *
+     * <p>京东/美团/饿了么这类走 {@code com.coloros.sceneservice} 代发的卡片
+     * 没有通知、没有 SDK 标记：PM 扫描（SYSTEM 分组）和通知通路的 observed
+     * 收录都发现不了。ui_data 的 {@code options.dataSourcePkgName} 是唯一
+     * 可靠来源归属——卡片第一次出现就是发现时机，走
+     * {@link SourceSettings#callHost} 的 {@code status} 方法 observed 路径
+     * 写进 OBSERVED 分组（上限 512），与通知通路入册同一条路。
+     *
+     * <p>context 不能只靠 {@link #hostContext}：它要等第一条通知流过
+     * {@link #post} 才赋值，宿主刚重启、卡片先到时会静默空转。
+     */
+    private void markObserved(String pkg) {
+        Context context = hostContext != null ? hostContext : currentAppContext();
+        if (context == null || pkg == null || pkg.isEmpty()) return;
+        if (RENDER_SOURCE.equals(pkg)) return;
+        String label = appLabel(context, pkg);
+        Bundle observed = new Bundle();
+        observed.putBoolean("observed", true);
+        observed.putString("label", label);
+        Bundle result = SourceSettings.callHost(context, "status", pkg, observed);
+        // ColorOS 上宿主拉不起本模块 Provider（callHost 静默失败），广播给模块的
+        // 静态接收器补一路——广播送达时系统顺带拉起模块进程，这是 Provider 做不到的。
+        // 必须 setClassName 显式指定组件：Android 8+ 的静态接收器收不到隐式广播
+        // （setPackage 仍算隐式，会被静默丢弃）。
+        try {
+            context.sendBroadcast(new Intent(ObservedReceiver.ACTION_OBSERVED)
+                    .setClassName(ObservedReceiver.MODULE_PACKAGE,
+                            ObservedReceiver.class.getName())
+                    .putExtra("pkg", pkg)
+                    .putExtra("label", label));
+        } catch (RuntimeException error) {
+            Log.w(TAG, "Observed broadcast failed", error);
+        }
+        // 终究通道：宿主侧暂存，等用户打开模块界面时经 ACTION_PULL 有序广播拉走。
+        // ColorOS 连显式广播冷启动模块进程都拦（reason: oplus startup），
+        // 只有模块进程活着时才可能直接送达——暂存+拉取保证不丢。
+        try {
+            android.content.SharedPreferences pending =
+                    context.getSharedPreferences("wristkit_pending", Context.MODE_PRIVATE);
+            JSONObject map = new JSONObject(pending.getString("observed", "{}"));
+            if (!map.has(pkg)) {
+                map.put(pkg, label);
+                pending.edit().putString("observed", map.toString()).apply();
+            }
+        } catch (JSONException | RuntimeException error) {
+            Log.w(TAG, "Observed stash failed", error);
+        }
+        Log.i(TAG, "Observed pkg=" + pkg + " provider=" + (result != null ? "ok" : "unreachable"));
+    }
+
+    /** 懒取当前进程 Application（宿主重启后、尚无通知流过时的 context 兜底）。 */
+    private static Context currentAppContext() {
+        try {
+            Class<?> activityThread = Class.forName("android.app.ActivityThread");
+            Object app = activityThread.getMethod("currentApplication").invoke(null);
+            if (app instanceof Context) return ((Context) app).getApplicationContext();
+        } catch (Throwable ignored) {
+        }
+        return null;
     }
 
     /** 构造渲染卡的载体通知。来源应用解析不到 uid 时无法建包，直接放弃。 */

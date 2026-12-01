@@ -1,5 +1,6 @@
 package dev.wristkit.ui
 
+import android.content.BroadcastReceiver
 import android.content.ComponentName
 import android.content.ContentValues
 import android.content.Context
@@ -937,10 +938,52 @@ object ConfigStore {
     }
 
     suspend fun load(context: Context): UnifiedConfigState = withContext(Dispatchers.IO) {
+        // 先拉宿主暂存的「场景代发来源发现」：ColorOS 禁止宿主冷启动本模块进程，
+        // 入册数据在宿主侧等着，用户打开界面这一刻才能交接（见 ObservedReceiver）。
+        pullPendingObserved(context)
         if (context.packageName == HOST_PKG) {
             return@withContext loadInProcess(context)
         }
         loadViaRoot(context)
+    }
+
+    /**
+     * 有序广播拉取宿主暂存的发现列表并落盘 OBSERVED 分组。
+     *
+     * <p>宿主收到 {@link dev.wristkit.wristlive.ObservedReceiver#ACTION_PULL} 后
+     * 把暂存 JSON 填进结果包，这里逐条 {@code markObservedLocal}。等不到结果
+     * （监听器未连接等）就跳过，下次打开再拉。
+     */
+    private fun pullPendingObserved(context: Context) {
+        val latch = java.util.concurrent.CountDownLatch(1)
+        val pull = Intent(dev.wristkit.wristlive.ObservedReceiver.ACTION_PULL)
+            .setPackage(dev.wristkit.wristlive.ObservedReceiver.HOST_PACKAGE)
+        try {
+            context.sendOrderedBroadcast(pull, null, object : BroadcastReceiver() {
+                override fun onReceive(ctx: Context?, intent: Intent?) {
+                    try {
+                        val raw = getResultExtras(true)
+                            ?.getString(dev.wristkit.wristlive.ObservedReceiver.EXTRA_ENTRIES)
+                        if (!raw.isNullOrEmpty()) {
+                            val map = JSONObject(raw)
+                            val keys = map.keys()
+                            while (keys.hasNext()) {
+                                val pkg = keys.next()
+                                dev.wristkit.wristlive.SourceSettings.markObservedLocal(
+                                    context, pkg, map.optString(pkg))
+                            }
+                        }
+                    } catch (_: Throwable) {
+                        // 解析失败不影响界面加载。
+                    }
+                    latch.countDown()
+                }
+            }, null, 0, null, null)
+        } catch (_: Throwable) {
+            latch.countDown()
+            return
+        }
+        latch.await(1200, java.util.concurrent.TimeUnit.MILLISECONDS)
     }
 
     /**

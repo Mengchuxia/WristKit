@@ -187,19 +187,39 @@ public final class SeedlingBridge {
             lastDataHash.put(cardKey, hash);
             JSONObject uiData = root.optJSONObject("ui_data");
             if (uiData == null) return;
+            String pkg = sourcePkg(root.optJSONObject("options"));
             Context context = currentAppContext();
             if (context == null) return;
             JSONObject payload = new JSONObject();
             payload.put("event", "data");
             payload.put("serviceId", serviceId);
             payload.put("uiData", uiData.toString());
+            if (pkg != null) payload.put("pkg", pkg);
             context.sendBroadcast(new Intent(ACTION_CARD)
                     .setPackage(HOST)
                     .putExtra(EXTRA_CARD, payload.toString()));
-            Log.i(TAG, "ui_data sid=" + serviceId + " keys=" + uiData.length());
+            Log.i(TAG, "ui_data sid=" + serviceId + " keys=" + uiData.length()
+                    + (pkg != null ? " pkg=" + pkg : ""));
         } catch (Throwable ignored) {
             // 解析失败不影响数据流。
         }
+    }
+
+    /**
+     * 从卡片 options 里抠数据来源包名。
+     *
+     * <p>ui_data 的 {@code options} 段带 {@code dataSourcePkgName}（实测京东
+     * 配送卡 = {@code com.jingdong.app.mall}）。这是场景代发卡唯一可靠的来源
+     * 归属——代发方是 {@code com.coloros.sceneservice}，但数据源头是业务应用。
+     * 宿主拿它自动入册 OBSERVED，不再依赖「应用先发一条通知」。
+     */
+    private static String sourcePkg(JSONObject options) {
+        if (options == null) return null;
+        for (String key : new String[]{"dataSourcePkgName", "sourcePkgName", "pkgName", "packageName"}) {
+            String value = options.optString(key, "");
+            if (!value.isEmpty() && value.indexOf('.') > 0 && value.length() < 120) return value;
+        }
+        return null;
     }
 
     /** SystemUI 进程的 Application Context（钩子回调里懒取）。 */

@@ -51,6 +51,8 @@ public final class SourceSettings extends ContentProvider {
     public static final int MEDIA = 2;
     public static final int CALL = 4;
     public static final int OBSERVED = 8;
+    /** 系统发现：装有 Seedling SDK 标记（Provider/Intent）的流体云能力应用。 */
+    public static final int SYSTEM = 16;
 
     public static final int DND_OFF = 0;
     public static final int DND_BIDIRECTIONAL = 1;
@@ -367,11 +369,91 @@ public final class SourceSettings extends ContentProvider {
                 merge(sources, MEDIA_PACKAGES[i], MEDIA_LABELS[i], MEDIA);
             }
         }
-        for (int category : new int[]{FOCUS, MEDIA, CALL, OBSERVED}) {
+        for (int category : new int[]{FOCUS, MEDIA, CALL, SYSTEM, OBSERVED}) {
             JSONObject group = readGroup(context, category);
             group.keys().forEachRemaining(pkg -> merge(sources, pkg, group.optString(pkg, pkg), category));
         }
         return sources;
+    }
+
+    /**
+     * 系统发现：扫 PackageManager 里带 Seedling SDK 标记的应用。
+     *
+     * <p>ColorOS 流体云能力应用会在清单里声明 {@code *SeedlingCardWidgetProvider}
+     * Provider 或 {@code com.oplus.seedling.action.SEEDLING_CARD} Intent——这是应用
+     * 自己集成流体云 SDK 的痕迹，比「等卡片出现才进 OBSERVED」更早一步。实测扫到
+     * 录音机、日历、文件管理、时钟、天气、抖音、支付宝、大麦、便签、钱包、音乐等
+     * 一批不在预置名单里的应用。结果写进 SYSTEM 分组，UI 标签显示「系统识别」。
+     *
+     * <p>注意：场景服务代发的应用（京东/美团/饿了么这类无 SDK 标记、数据经
+     * {@code com.coloros.sceneservice} 代发的）扫不到，仍靠 OBSERVED 或预置名单。
+     */
+    public static void discoverSystemSources(Context context) {
+        if (context == null) return;
+        // 全量扫包较重，24 小时节流一次；已有结果时不阻塞启动。
+        long last = prefs(context).getLong("system.discovered_at", 0);
+        if (SystemClock.elapsedRealtime() - last < 24 * 3600_000L
+                && readGroup(context, SYSTEM).length() > 0) {
+            return;
+        }
+        try {
+            android.content.pm.PackageManager pm = context.getPackageManager();
+            Map<String, String> found = new LinkedHashMap<>();
+            // 标准 Intent：SEEDLING_CARD / SEEDLING_CARD_UPDATE。
+            for (String action : new String[]{
+                    "com.oplus.seedling.action.SEEDLING_CARD",
+                    "com.oplus.seedling.action.SEEDLING_SERVICE",
+                    "oplus.intent.action.SEEDLING_CARD_UPDATE"}) {
+                for (android.content.pm.ResolveInfo ri :
+                        pm.queryBroadcastReceivers(new Intent(action), 0)) {
+                    if (ri.activityInfo != null) markFound(pm, found, ri.activityInfo.packageName);
+                }
+                for (android.content.pm.ResolveInfo ri :
+                        pm.queryIntentServices(new Intent(action), 0)) {
+                    if (ri.serviceInfo != null) markFound(pm, found, ri.serviceInfo.packageName);
+                }
+            }
+            // Provider 类名兜底：录音机用自定义 Action（oplus.intent.action.xxx.SEEDLING_CARD），
+            // Intent 扫不到，但 Provider 名一定含 Seedling。
+            for (android.content.pm.PackageInfo pi :
+                    pm.getInstalledPackages(android.content.pm.PackageManager.GET_PROVIDERS)) {
+                if (pi.providers == null) continue;
+                for (android.content.pm.ProviderInfo provider : pi.providers) {
+                    String name = provider.name != null ? provider.name : "";
+                    if (name.contains("Seedling") || name.contains("seedling")) {
+                        markFound(pm, found, pi.packageName);
+                        break;
+                    }
+                }
+            }
+            found.remove(context.getPackageName());
+            if (found.isEmpty()) return;
+            JSONObject group = new JSONObject();
+            for (Map.Entry<String, String> entry : found.entrySet()) {
+                group.put(entry.getKey(), entry.getValue());
+            }
+            prefs(context).edit().putString("catalog." + SYSTEM, group.toString())
+                    .putLong("system.discovered_at", SystemClock.elapsedRealtime()).apply();
+            android.util.Log.i("SourceSettings", "system discovery found " + found.size()
+                    + " seedling-capable apps");
+        } catch (Throwable error) {
+            android.util.Log.w("SourceSettings", "system discovery failed", error);
+        }
+    }
+
+    private static void markFound(android.content.pm.PackageManager pm,
+                                  Map<String, String> found, String pkg) {
+        if (pkg == null || found.containsKey(pkg)) return;
+        // 无桌面图标的是系统服务进程（pantanal.ums/metis/sceneservice 这类），
+        // 不是用户可选的来源应用，过滤掉避免名单噪音。
+        if (pm.getLaunchIntentForPackage(pkg) == null) return;
+        CharSequence label = null;
+        try {
+            label = pm.getApplicationLabel(pm.getApplicationInfo(pkg, 0));
+        } catch (Throwable ignored) {
+            // 卸载竞态等，用包名兜底。
+        }
+        found.put(pkg, label == null || label.length() == 0 ? pkg : label.toString());
     }
 
     public static int catalogCount(Context context) {
@@ -717,6 +799,30 @@ public final class SourceSettings extends ContentProvider {
         if (group.length() > 0 && getContext() != null) {
             prefs(getContext()).edit().putString("catalog." + category, group.toString()).apply();
             cachedCatalog = null;
+        }
+    }
+
+    /**
+     * 进程内直接写入 OBSERVED 分组。
+     *
+     * <p>宿主（com.huawei.health）在 ColorOS 上拉不起本模块的 Provider 进程
+     * （OplusAppStartupManager 限制），{@link #callHost} 的 {@code status} 入册
+     * 路径会静默失败。宿主改发 {@link ObservedReceiver#ACTION_OBSERVED} 广播，
+     * 由模块自己的接收器调本方法落盘。语义与 Provider 的 {@code status} 路径一致：
+     * 已在任何分组的不重复入册，上限 512。
+     */
+    public static void markObservedLocal(Context context, String pkg, String label) {
+        if (context == null || !validPackage(pkg)) return;
+        try {
+            if (list(context).containsKey(pkg)) return;
+            JSONObject group = readGroup(context, OBSERVED);
+            if (group.length() >= 512) return;
+            String name = (label == null || label.isEmpty() || label.length() > 120) ? pkg : label;
+            group.put(pkg, name);
+            prefs(context).edit().putString("catalog." + OBSERVED, group.toString()).apply();
+            android.util.Log.i("SourceSettings", "observed local pkg=" + pkg + " label=" + name);
+        } catch (JSONException | RuntimeException error) {
+            android.util.Log.w("SourceSettings", "markObservedLocal failed", error);
         }
     }
 
