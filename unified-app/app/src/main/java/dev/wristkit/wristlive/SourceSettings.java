@@ -666,13 +666,14 @@ public final class SourceSettings extends ContentProvider {
                     Source known = cachedCatalog.get(arg);
                     if (known == null && extras != null && extras.getBoolean("observed")) {
                         JSONObject group = readGroup(context, OBSERVED);
-                        if (group.length() < 512) {
-                            try {
-                                group.put(arg, extras.getString("label", arg));
-                                prefs(context).edit().putString("catalog." + OBSERVED, group.toString()).apply();
-                                cachedCatalog = null;
-                            } catch (JSONException ignored) { }
-                        }
+                        try {
+                            // 满员淘汰最早入册的一条（JSONObject 用 LinkedHashMap
+                            // 保插入序，keys().next() 即最旧），避免新发现被永久挡死。
+                            while (group.length() >= 512) group.remove(group.keys().next());
+                            group.put(arg, extras.getString("label", arg));
+                            prefs(context).edit().putString("catalog." + OBSERVED, group.toString()).apply();
+                            cachedCatalog = null;
+                        } catch (JSONException ignored) { }
                     }
                     result.putBoolean("liveEnabled", isLinkageEnabled(context) && isLiveEnabled(context));
                     result.putBoolean("syncAllFocus", isSyncAllFocus(context));
@@ -816,7 +817,8 @@ public final class SourceSettings extends ContentProvider {
         try {
             if (list(context).containsKey(pkg)) return;
             JSONObject group = readGroup(context, OBSERVED);
-            if (group.length() >= 512) return;
+            // 满员淘汰最旧（插入序头部），新发现不被永久挡死。
+            while (group.length() >= 512) group.remove(group.keys().next());
             String name = (label == null || label.isEmpty() || label.length() > 120) ? pkg : label;
             group.put(pkg, name);
             prefs(context).edit().putString("catalog." + OBSERVED, group.toString()).apply();

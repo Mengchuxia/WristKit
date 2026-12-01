@@ -45,6 +45,8 @@ public final class SeedlingSourceBridge {
 
     private static boolean installed;
     private static final Map<String, Long> lastSent = new LinkedHashMap<>();
+    /** 日志节流账本（quiet() 用）：热路径同 key 2 秒一条。 */
+    private static final Map<String, Long> lastLog = new LinkedHashMap<>();
     /** 已经动态挂过 hook 的 Provider 类，避免重复。 */
     private static final java.util.Set<String> providerHooked = new java.util.HashSet<>();
     /** 保留一份 module 引用，供运行期懒挂载 Provider 子类使用。 */
@@ -143,11 +145,14 @@ public final class SeedlingSourceBridge {
                             } catch (Throwable error) {
                                 Log.w(TAG, "provider class hook failed", error);
                             }
-                            String args = describe(chain);
-                            Log.i(TAG, "provider call " + cls + " " + args);
                             Object result = chain.proceed();
-                            if (result instanceof android.os.Bundle) {
-                                Log.i(TAG, "provider result " + bundleText((android.os.Bundle) result));
+                            // provider call 每次数据刷新都触发（时钟卡实测每秒级），
+                            // 日志按类节流 + 截断，避免 SystemUI 里刷出兆级 logcat。
+                            if (!quiet("pc:" + cls)) {
+                                Log.i(TAG, "provider call " + cls + " " + clip(describe(chain)));
+                                if (result instanceof android.os.Bundle) {
+                                    Log.i(TAG, "provider result " + clip(bundleText((android.os.Bundle) result)));
+                                }
                             }
                             return result;
                         });
@@ -182,8 +187,10 @@ public final class SeedlingSourceBridge {
                                     String argType = arg.getClass().getName();
                                     if (!argType.contains("SeedlingCard")) continue;
                                     emit(packageName, "card:" + name, arg, null);
-                                    Log.i(TAG, "card " + name + " fields="
-                                            + extractCard(arg).toString());
+                                    if (!quiet("card:" + packageName + ':' + name)) {
+                                        Log.i(TAG, "card " + name + " fields="
+                                                + clip(extractCard(arg).toString()));
+                                    }
                                 }
                             } catch (Throwable error) {
                                 Log.w(TAG, "card capture failed", error);
@@ -542,8 +549,8 @@ public final class SeedlingSourceBridge {
 
             Context context = hostContext(value);
             if (context == null) {
-                // 拿不到 Context 时退化为日志取证，仍能看到完整字段结构。
-                Log.i(TAG, "source " + source + " pkg=" + packageName + " json=" + json);
+                // 拿不到 Context 时退化为日志取证，仍能看到字段结构（截断防刷屏）。
+                Log.i(TAG, "source " + source + " pkg=" + packageName + " json=" + clip(json));
                 return;
             }
             context.sendBroadcast(new Intent(ACTION_CARD)
@@ -597,7 +604,11 @@ public final class SeedlingSourceBridge {
             boolean getter = name.startsWith("get") && name.length() > 3;
             boolean isBool = name.startsWith("is") && name.length() > 2;
             if (!getter && !isBool) continue;
-            if ("getClass".equals(name)) continue;
+            // getClass/getDeclaringClass 这类反射元数据入口不取：
+            // 枚举的 getDeclaringClass 会一路爬进 ClassLoader，
+            // 实测把整棵类加载器对象图打进 fields（单卡多 KB 噪声、白耗 CPU）。
+            if ("getClass".equals(name) || "getDeclaringClass".equals(name)
+                    || "getClassLoader".equals(name) || "getSuperclass".equals(name)) continue;
             Object result;
             try {
                 result = method.invoke(node);
@@ -611,6 +622,13 @@ public final class SeedlingSourceBridge {
                     out.put(key, clip((String) result));
                 } else if (result instanceof Number || result instanceof Boolean) {
                     out.put(key, result);
+                } else if (result instanceof Enum) {
+                    // 枚举只取名字标量，绝不递归（递归=类加载器噪声，同上）。
+                    out.put(key, ((Enum<?>) result).name());
+                } else if (result instanceof Class) {
+                    out.put(key, ((Class<?>) result).getSimpleName());
+                } else if (result instanceof ClassLoader || result instanceof Package) {
+                    // 反射元数据不进 fields。
                 } else if (result instanceof java.util.Collection) {
                     out.put(key, clip(String.valueOf(result)));
                 } else if (!(result instanceof android.os.Bundle)) {
@@ -631,7 +649,16 @@ public final class SeedlingSourceBridge {
 
     private static String clip(String text) {
         if (text == null) return "";
-        return text.length() <= 4000 ? text : text.substring(0, 4000);
+        // 1200 字符足够看清字段名/结构；此前 4000 × 每卡多字段，
+        // 日志行单条就能到几十 KB（logcat 环形缓冲与 CPU 都是白烧）。
+        return text.length() <= 1200 ? text : text.substring(0, 1200);
+    }
+
+    /** 同一 key 2 秒内只放行一条日志：热路径（provider call / card 回调）不刷屏。 */
+    private static boolean quiet(String key) {
+        long now = SystemClock.elapsedRealtime();
+        Long last = lastLog.put(key, now);
+        return last != null && now - last < 2_000L;
     }
 
     private static Class<?> load(ClassLoader loader, String name) {

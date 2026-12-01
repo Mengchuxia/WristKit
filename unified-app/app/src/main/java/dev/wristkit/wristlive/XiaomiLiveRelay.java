@@ -482,10 +482,14 @@ final class XiaomiLiveRelay {
         if ("source".equals(card.optString("event"))) {
             // 应用侧探针（方案 B）：拿到的是明文结构化数据，比渲染文本完整。
             // 现阶段先取证，确认字段真实结构后再做字段级映射。
+            // fields 截断：walk() 修掉反射噪声后仍可能上千字符，
+            // 单条日志行控制在 ~1.2KB（结构与键名完整可见即可）。
+            String fields = String.valueOf(card.optJSONObject("fields"));
+            if (fields.length() > 1200) fields = fields.substring(0, 1200) + "...";
             Log.i(TAG, "SOURCE pkg=" + card.optString("packageName")
                     + " from=" + card.optString("from")
                     + " text=" + card.optString("text")
-                    + " fields=" + card.optJSONObject("fields"));
+                    + " fields=" + fields);
             return;
         }
         String id = serviceId.isEmpty() ? cardId : serviceId;
@@ -954,6 +958,9 @@ final class XiaomiLiveRelay {
     private static final java.util.Map<String, String> renderSourceMap = new LinkedHashMap<>();
     /** serviceId → 强制 event（测试直通，见 applySeedling 的 liveEvent 字段）。 */
     private static final java.util.Map<String, String> forcedEvents = new LinkedHashMap<>();
+    /** markObserved 幂等账本：每包进程生命周期内只做一次完整入册尝试。 */
+    private static final java.util.Set<String> observedOnce =
+            java.util.Collections.synchronizedSet(new java.util.HashSet<>());
     static {
         // 已知映射种子（来自 LiveAlertModel 日志实证）。其余的运行时学习。
         renderSourceMap.put("536878631", "com.jingdong.app.mall");
@@ -982,6 +989,10 @@ final class XiaomiLiveRelay {
         Context context = hostContext != null ? hostContext : currentAppContext();
         if (context == null || pkg == null || pkg.isEmpty()) return;
         if (RENDER_SOURCE.equals(pkg)) return;
+        // 幂等早退：进度卡的 data 事件每秒级重复，每个包进程生命周期内
+        // 只做一次完整入册尝试（callHost IPC + 广播 + PM 查名都是重复开销）。
+        // 入册失败后的兜底是暂存 + UI 拉取，重试广播没有增量收益。
+        if (!observedOnce.add(pkg)) return;
         String label = appLabel(context, pkg);
         Bundle observed = new Bundle();
         observed.putBoolean("observed", true);

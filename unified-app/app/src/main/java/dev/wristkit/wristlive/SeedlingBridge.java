@@ -435,17 +435,19 @@ public final class SeedlingBridge {
             Log.i(TAG, "ULE view probe ready");
             // 补漏扫描：挂钩只拦「之后」的挂窗事件。模块更新后 SystemUI 未重启、
             // 或插件类晚于挂钩加载时，已挂窗的 ULE 视图会永远采不到（实测京东卡
-            // 就这样整张漏掉）。启动后两次扫描 + 每 5 分钟兜底，把存量视图补挂上。
+            // 就这样整张漏掉）。启动后两次扫描 + 每 15 分钟兜底，把存量视图补挂上。
+            // 主通路是事件驱动采样（OnPreDraw），兜底扫描只是保险，
+            // 5 分钟一轮纯属白耗电，拉长到 15 分钟。
             android.os.Handler handler = new android.os.Handler(android.os.Looper.getMainLooper());
             handler.postDelayed(SeedlingBridge::sweepUnprobed, 3_000L);
             handler.postDelayed(SeedlingBridge::sweepUnprobed, 30_000L);
             Runnable repeat = new Runnable() {
                 @Override public void run() {
                     sweepUnprobed();
-                    handler.postDelayed(this, 300_000L);
+                    handler.postDelayed(this, 900_000L);
                 }
             };
-            handler.postDelayed(repeat, 300_000L);
+            handler.postDelayed(repeat, 900_000L);
         } catch (Throwable error) {
             Log.w(TAG, "ULE view probe unavailable", error);
         }
