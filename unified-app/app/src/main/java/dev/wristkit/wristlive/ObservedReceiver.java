@@ -29,6 +29,6 @@ public class ObservedReceiver extends BroadcastReceiver {
         String pkg = intent.getStringExtra("pkg");
         if (pkg == null || pkg.isEmpty()) return;
         SourceSettings.markObservedLocal(context.getApplicationContext(),
-                pkg, intent.getStringExtra("label"));
+                pkg, intent.getStringExtra("label"), intent.getStringExtra("sid"));
     }
 }

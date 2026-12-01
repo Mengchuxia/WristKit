@@ -67,8 +67,15 @@ public final class SeedlingBridge {
             java.util.Collections.synchronizedMap(new java.util.WeakHashMap<>());
     /** 采样日志默认关闭：倒计时期间每秒一条 Log.i 在 SystemUI 里是实打实的开销。 */
     private static final boolean DEBUG = Log.isLoggable(TAG, Log.DEBUG);
-    /** ULE 卡片渲染容器类名（ColorOS 16 实测）。 */
-    private static final String ULE_VIEW = "com.oplus.ule.lite.sc";
+    /**
+     * ULE 卡片渲染容器包名前缀（ColorOS 16 实测）。
+     *
+     * <p>ULE 视图都在 SeedlingSdk 动态插件（/data/user_de/0/com.android.systemui/
+     * files/seedlingsdk_plugin/SeedlingSdk.apk）里，类名经 ProGuard 混淆且
+     * 每次插件更新都会重排——写死单个类名（曾用 com.oplus.ule.lite.sc）在
+     * 插件升级后整批漏采（淘宝闪购履约卡实测全漏）。包名前缀不受混淆影响。
+     */
+    private static final String ULE_PREFIX = "com.oplus.ule.lite.";
 
     private SeedlingBridge() {}
 
@@ -180,7 +187,18 @@ public final class SeedlingBridge {
             JSONObject root = new JSONObject(json);
             String cardKey = root.optString("card_unique_key");
             if (cardKey.isEmpty()) return;
-            String serviceId = cardKey.contains("&") ? cardKey.substring(0, cardKey.indexOf('&')) : cardKey;
+            // card_unique_key = "10000528&12&30_sid=536878973_rk=..&sk=.."：第一段是
+            // cardType（页面模板 ID，同一订单的大卡/中卡/胶囊形态各不相同），
+            // _sid= 才是真正的 serviceId。拿 cardType 当 sid 会让同一张订单在
+            // 手表上建出多张实况（实测淘宝闪购 10000528+10000532 → 双卡）。
+            String serviceId = null;
+            java.util.regex.Matcher realSid =
+                    java.util.regex.Pattern.compile("_sid=(\\d+)").matcher(cardKey);
+            if (realSid.find()) serviceId = realSid.group(1);
+            if (serviceId == null) {
+                serviceId = cardKey.contains("&")
+                        ? cardKey.substring(0, cardKey.indexOf('&')) : cardKey;
+            }
             Integer last = lastDataHash.get(cardKey);
             if (last != null && last == hash) return;
             if (lastDataHash.size() > 64) lastDataHash.clear();
@@ -421,12 +439,12 @@ public final class SeedlingBridge {
                     .intercept(chain -> {
                         Object result = chain.proceed();
                         try {
-                            Object self = chain.getThisObject();
-                            if (self instanceof android.view.View) {
-                                android.view.View view = (android.view.View) self;
-                                String name = view.getClass().getName();
-                                if (name.equals(ULE_VIEW)) probeTree(view, name);
-                            }
+                        Object self = chain.getThisObject();
+                        if (self instanceof android.view.View) {
+                            android.view.View view = (android.view.View) self;
+                            String name = view.getClass().getName();
+                            if (isUleView(name) && !hasProbedAncestor(view)) probeTree(view, name);
+                        }
                         } catch (Throwable ignored) {
                             // 探针失败绝不影响 SystemUI。
                         }
@@ -478,10 +496,34 @@ public final class SeedlingBridge {
         }
     }
 
+    /** ULE 引擎视图判定：包名前缀匹配，插件混淆类名变化免疫。 */
+    private static boolean isUleView(String className) {
+        return className != null && className.startsWith(ULE_PREFIX);
+    }
+
+    /**
+     * 祖先防重：同一棵 ULE 视图树只挂一个探针。
+     *
+     * <p>前缀匹配放开后，树的每一层（根容器、customview、components…）
+     * 都会命中——若不防重，一张卡挂 N 个探针 = 同一帧发 N 条重复广播。
+     * 根视图（最浅层）先挂，子层看到祖先已在册即跳过；
+     * 根 detach 时探针连同注册一起移除，sweep 下轮会重新补挂整棵树。
+     */
+    private static boolean hasProbedAncestor(android.view.View view) {
+        android.view.ViewParent parent = view.getParent();
+        while (parent instanceof android.view.View) {
+            if (probing.containsKey(parent)) return true;
+            parent = ((android.view.View) parent).getParent();
+        }
+        return false;
+    }
+
     private static void collectUle(android.view.View view, int depth) {
         if (view == null || depth > 24) return;
         try {
-            if (ULE_VIEW.equals(view.getClass().getName())) probeTree(view, ULE_VIEW);
+            if (isUleView(view.getClass().getName()) && !hasProbedAncestor(view)) {
+                probeTree(view, view.getClass().getName());
+            }
             if (view instanceof android.view.ViewGroup) {
                 android.view.ViewGroup group = (android.view.ViewGroup) view;
                 for (int i = 0; i < group.getChildCount(); i++) {
@@ -502,6 +544,10 @@ public final class SeedlingBridge {
                 String serviceId = findServiceId(root);
                 probe = new Probe(root, className, serviceId, root.getContext());
                 probing.put(root, probe);
+            }
+            if (DEBUG) {
+                Log.i(TAG, "ule probe attached cls=" + className
+                        + " sid=" + probe.serviceId + " tag=" + describeTag(root));
             }
             registerResync(root.getContext());
             // 事件驱动采样：ULE 每次让卡片重绘（文本变化、倒计时跳秒、进度刷新）

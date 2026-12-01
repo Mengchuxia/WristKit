@@ -40,6 +40,7 @@ object LsposedProbe {
     private const val MODULE_PKG = "dev.wristkit"
     private const val SCOPE_HEALTH = "com.huawei.health"
     private const val SCOPE_NOTIFICATION = "com.miui.notification"
+    private const val SCOPE_SYSTEMUI = "com.android.systemui"
     private const val SCOPE_CALENDAR = "com.android.calendar"
 
     /** 系统时钟作用域随厂商变化：小米为 deskclock，ColorOS 为 coloros/oplus 之一。 */
@@ -242,8 +243,16 @@ object LsposedProbe {
             }
 
             val hasHealth = scopedApps.contains(SCOPE_HEALTH)
-            // 通知管理作用域是小米超级岛来源名单专用，ColorOS 无对等组件。
-            val hasNotif = !PlatformProfile.hasSourceCatalog() || scopedApps.contains(SCOPE_NOTIFICATION)
+            // 来源采集作用域随平台变化：小米超级岛查「通知管理」（com.miui.notification），
+            // ColorOS 没有对等组件，查「系统界面」（com.android.systemui，Seedling 解码探针挂这里）。
+            // 以前 ColorOS 直接当已勾选，检测页会凭空显示「通知管理✓」——那是 MIUI 专属作用域，
+            // 一加上根本没有这个包，等于没检测。
+            val hasNotif = if (PlatformProfile.hasSourceCatalog()) {
+                scopedApps.contains(SCOPE_NOTIFICATION)
+            } else {
+                scopedApps.contains(SCOPE_SYSTEMUI)
+            }
+            val sourceScopeName = if (PlatformProfile.hasSourceCatalog()) "通知管理" else "系统界面"
             val hasClock = CLOCK_SCOPES.any { scopedApps.contains(it) }
             val hasCalendar = scopedApps.contains(SCOPE_CALENDAR)
 
@@ -266,14 +275,15 @@ object LsposedProbe {
             }
 
             val optionalMissing = buildList {
-                if (!hasNotif) add("通知管理")
+                if (!hasNotif) add(sourceScopeName)
                 // 时钟作用域只服务闹钟联动；OPPO 系已移除该功能，不再提示。
                 if (!hasClock && PlatformProfile.supportsAlarmLinkage()) add("时钟")
             }
+            val featureHint = if (PlatformProfile.supportsAlarmLinkage()) "实况窗/闹钟同步" else "实况窗同步"
             val detailMsg = if (optionalMissing.isEmpty()) {
                 "已完整勾选所需作用域，重启运动健康即可生效"
             } else {
-                "核心作用域「华为运动健康」已勾选；如需实况窗/闹钟同步，可按需勾选：${optionalMissing.joinToString("、")}"
+                "核心作用域「华为运动健康」已勾选；如需$featureHint，可按需勾选：${optionalMissing.joinToString("、")}"
             }
 
             return LsposedCheckResult(

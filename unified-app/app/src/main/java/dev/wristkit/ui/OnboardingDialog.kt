@@ -81,10 +81,12 @@ internal fun OnboardingCheckDialog(
             )
 
             if (!state.inProcessMode) {
+                // 来源采集作用域随平台改名：小米=通知管理，ColorOS=系统界面。
+                val sourceScopeName = if (PlatformProfile.hasSourceCatalog()) "通知管理" else "系统界面"
                 val scopeDetail = if (lsp.isCoreReady) {
                     buildString {
                         append("运动健康✓")
-                        append(if (lsp.scopedNotification) "  通知管理✓" else "  通知管理未勾")
+                        append(if (lsp.scopedNotification) "  ${sourceScopeName}✓" else "  ${sourceScopeName}未勾")
                         if (PlatformProfile.supportsAlarmLinkage()) {
                             append(if (lsp.scopedClock) "  时钟✓" else "  时钟未勾")
                         }
@@ -122,6 +124,9 @@ internal fun OnboardingCheckDialog(
             }
 
             if (!state.inProcessMode) {
+                // 平台措辞：小米=超级岛焦点通知，ColorOS=流体云卡片。别在一加上说「小米超级岛」。
+                val liveSourceName = if (PlatformProfile.hasSourceCatalog()) "超级岛焦点通知" else "流体云卡片"
+                val liveShortName = if (PlatformProfile.hasSourceCatalog()) "超级岛" else "流体云"
                 HomeDocksBanner(
                     title = if (state.healthNotificationListenerEnabled) {
                         "运动健康通知使用权已开启"
@@ -129,9 +134,9 @@ internal fun OnboardingCheckDialog(
                         "未开启运动健康通知使用权"
                     },
                     detail = if (state.healthNotificationListenerEnabled) {
-                        "小米超级岛焦点通知可实时转换为手表实况窗"
+                        "${liveSourceName}可实时转换为手表实况窗"
                     } else {
-                        "超级岛实况窗必需权限，请开启华为运动健康的通知使用权"
+                        "${liveShortName}实况窗必需权限，请开启华为运动健康的通知使用权"
                     },
                     ok = state.healthNotificationListenerEnabled,
                     actionLabel = if (state.healthNotificationListenerEnabled) {

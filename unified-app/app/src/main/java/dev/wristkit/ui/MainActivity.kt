@@ -145,7 +145,11 @@ class MainActivity : ComponentActivity() {
         // 打开界面即把最新配置广播给宿主进程。ColorOS 上 com.huawei.health
         // 受 Android 11+ 包可见性限制读不到配置 Provider，广播是唯一可靠的下发通道；
         // 设置项变更时 SourceSettings 的 setter 也会再推一次。
-        runCatching { dev.wristkit.wristlive.SourceSettings.pushConfig(this) }
+        // ensureDefaults：首次运行给常用应用（时钟/外卖/打车）预勾选，之后尊重用户改动。
+        runCatching {
+            dev.wristkit.wristlive.SourceSettings.ensureDefaults(this)
+            dev.wristkit.wristlive.SourceSettings.pushConfig(this)
+        }
         val prefs = getSharedPreferences("assistant_ui_prefs", Context.MODE_PRIVATE)
         setContent {
             var themeMode by remember {
@@ -770,12 +774,14 @@ private fun HomeTabScreen(
                     )
 
                     if (!state.inProcessMode) {
+                        // 来源采集作用域随平台改名：小米=通知管理，ColorOS=系统界面。
+                        val sourceScopeName = if (PlatformProfile.hasSourceCatalog()) "通知管理" else "系统界面"
                         HomeDocksBanner(
                             title = if (lsp.isCoreReady) "已勾选 LSPosed 作用域" else lsp.headline,
                             detail = if (lsp.isCoreReady) {
                                 buildString {
                                     append("运动健康✓")
-                                    append(if (lsp.scopedNotification) "  通知管理✓" else "  通知管理未勾")
+                                    append(if (lsp.scopedNotification) "  ${sourceScopeName}✓" else "  ${sourceScopeName}未勾")
                                     if (PlatformProfile.supportsAlarmLinkage()) {
                                         append(if (lsp.scopedClock) "  时钟✓" else "  时钟未勾")
                                     }
@@ -801,7 +807,11 @@ private fun HomeTabScreen(
                                 if (PlatformProfile.supportsDndLinkage()) "华为运动健康可接收通知，助手可控制手机勿扰"
                                 else "华为运动健康可接收通知，实况窗可正常同步"
                             } else {
-                                "超级岛实况窗与勿扰联动需要通知使用权及勿扰控制权限"
+                                if (PlatformProfile.supportsDndLinkage()) {
+                                    "超级岛实况窗与勿扰联动需要通知使用权及勿扰控制权限"
+                                } else {
+                                    "流体云实况窗同步需要开启华为运动健康的通知使用权"
+                                }
                             },
                             ok = permsOk,
                             actionLabel = if (permsOk) {

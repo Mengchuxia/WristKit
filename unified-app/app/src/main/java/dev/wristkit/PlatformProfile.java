@@ -172,6 +172,20 @@ public final class PlatformProfile {
         return family() == Family.XIAOMI;
     }
 
+    /**
+     * 是否展示「通话状态实况」入口。
+     *
+     * <p>小米系通话超级岛走焦点通知（{@code miui.focus.param}），与实况窗语义同构，
+     * 保留入口。ColorOS 的系统电话未接入流体云（upk 档案无通话模板卡），来电是
+     * 全屏界面 + 普通通知，只能转译成兜底文本卡且随通知生灭，可能被全屏来电界面
+     * 压制；华为健康自带的消息通知已把来电提醒推到手表（蓝牙原生能力，不走本
+     * 模块链路）。未验证且价值重叠，ColorOS 上隐藏入口；转发逻辑保留在 Relay
+     * （{@code syncCall} 缺省 false），真机来电验证通过后再放出。
+     */
+    public static boolean supportsCallLive() {
+        return family() == Family.XIAOMI;
+    }
+
     /** 系统是否提供 Android 16 原生 Live Updates 提升标记。 */
     public static boolean supportsPromotedOngoing() {
         return Build.VERSION.SDK_INT >= 36;

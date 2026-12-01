@@ -140,6 +140,33 @@ public final class SourceSettings extends ContentProvider {
         if (context == null) return;
         try {
             Bundle config = new Bundle();
+            // 官方卡包档案随配置下发，宿主侧字段级映射即时升级，不依赖编译期写死。
+            // 扫描较重（root tar 36MB 解析）不能卡 UI 线程：有缓存先随包下发，
+            // 后台线程做指纹节流重扫；首次无缓存时扫完补推一次（递归深度 1）。
+            try {
+                String profiles = UpkProfileScanner.profiles(context);
+                boolean hadCache = profiles != null && !profiles.isEmpty();
+                if (hadCache) {
+                    if (profiles.length() > 400_000) {
+                        int cut = profiles.lastIndexOf('}');
+                        profiles = cut > 0 ? profiles.substring(0, cut + 1) : null;
+                    }
+                    if (profiles != null) config.putString("profiles", profiles);
+                }
+                final android.content.Context app = context.getApplicationContext();
+                new Thread(() -> {
+                    try {
+                        UpkProfileScanner.scanIfNeeded(app);
+                        if (!hadCache) {
+                            String fresh = UpkProfileScanner.profiles(app);
+                            if (fresh != null && !fresh.isEmpty()) pushConfig(app);
+                        }
+                    } catch (Throwable ignored) {
+                    }
+                }, "upk-scan").start();
+            } catch (Throwable profileError) {
+                android.util.Log.w("SourceSettings", "profile scan skipped", profileError);
+            }
             config.putBoolean("liveEnabled", isLinkageEnabled(context) && isLiveEnabled(context));
             config.putBoolean("syncAllFocus", isSyncAllFocus(context));
             config.putBoolean("syncMedia", isSyncMedia(context));
@@ -148,14 +175,23 @@ public final class SourceSettings extends ContentProvider {
             config.putInt("progressTemplate", getProgressTemplate(context));
             java.util.ArrayList<String> enabledPackages = new java.util.ArrayList<>();
             java.util.ArrayList<Integer> categories = new java.util.ArrayList<>();
+            java.util.ArrayList<String> disabledPackages = new java.util.ArrayList<>();
             for (Map.Entry<String, Source> entry : list(context).entrySet()) {
-                if (!enabled(context, entry.getKey())) continue;
+                if (!enabled(context, entry.getKey())) {
+                    // 显式关闭的单独收集：全部应用模式下它是「屏蔽例外」，宿主要按它拦截。
+                    if (isExplicitlyDisabled(context, entry.getKey())) {
+                        disabledPackages.add(entry.getKey());
+                    }
+                    continue;
+                }
                 enabledPackages.add(entry.getKey());
                 categories.add(entry.getValue().categories);
             }
             appendMissingEnabled(context, enabledPackages, categories);
+            appendMissingDisabled(context, disabledPackages);
             config.putStringArrayList("enabledPackages", enabledPackages);
             config.putIntegerArrayList("categoryValues", categories);
+            config.putStringArrayList("disabledPackages", disabledPackages);
             Intent intent = new Intent(ACTION_PUSH_CONFIG);
             intent.putExtra(EXTRA_CONFIG, config);
             context.sendBroadcast(intent);
@@ -193,6 +229,20 @@ public final class SourceSettings extends ContentProvider {
         if (key == null || key.startsWith("live.") || key.startsWith("dnd.")) return false;
         int first = key.indexOf('.');
         return first > 0 && key.indexOf('.', first + 1) > 0 && key.length() < 80;
+    }
+
+    /** 与 {@link #appendMissingEnabled} 对称：把「显式关闭、但不在系统来源清单里」的包补进屏蔽列表。 */
+    private static void appendMissingDisabled(Context context, java.util.List<String> packages) {
+        try {
+            for (Map.Entry<String, ?> entry : prefs(context).getAll().entrySet()) {
+                String key = entry.getKey();
+                if (!(entry.getValue() instanceof Boolean) || ((Boolean) entry.getValue())) continue;
+                if (!looksLikePackage(key) || packages.contains(key)) continue;
+                packages.add(key);
+            }
+        } catch (RuntimeException ignored) {
+            // 补齐失败不影响已收集到的屏蔽项。
+        }
     }
 
     public static boolean hostLinkageEnabled(Context context) {
@@ -489,6 +539,50 @@ public final class SourceSettings extends ContentProvider {
         return prefs(context).getBoolean(name, false);
     }
 
+    /**
+     * 默认挂载的应用：首次安装/清空配置后预勾选，用户可随时关闭。
+     *
+     * <p>覆盖最常用的实况场景——时钟计时器、外卖配送（京东/美团/饿了么）、打车导航。
+     * 预勾选只是「初始值」，之后一切以用户开关为准（关闭过就不会被重新打开）。
+     */
+    private static final String[] DEFAULT_ENABLED = {
+            "com.coloros.alarmclock", "com.oplus.alarmclock", "com.android.deskclock",
+            "com.jingdong.app.mall", "com.sankuai.meituan", "me.ele",
+            "com.sdu.didi.psenger", "com.autonavi.minimap"
+    };
+
+    /** 首次运行时给常用应用挂上默认开关；已处理过则跳过（尊重用户后续改动）。 */
+    public static void ensureDefaults(Context context) {
+        if (context == null) return;
+        try {
+            android.content.SharedPreferences prefs = prefs(context);
+            if (prefs.getBoolean("defaults.applied", false)) return;
+            android.content.SharedPreferences.Editor editor = prefs.edit();
+            for (String pkg : DEFAULT_ENABLED) {
+                if (!prefs.contains(pkg)) editor.putBoolean(pkg, true);
+            }
+            editor.putBoolean("defaults.applied", true);
+            editor.apply();
+            publish(context);
+        } catch (RuntimeException error) {
+            android.util.Log.w("SourceSettings", "ensureDefaults failed", error);
+        }
+    }
+
+    /** 该来源是否被用户显式关闭（区别于「从未设置」——未设置按模式默认）。 */
+    public static boolean isExplicitlyDisabled(Context context, String name) {
+        android.content.SharedPreferences prefs = prefs(context);
+        return prefs.contains(name) && !prefs.getBoolean(name, true);
+    }
+
+    /**
+     * 生效态勾选：全部应用模式下「从未设置」默认转发、显式关闭即屏蔽；
+     * 仅选中模式下仅显式开启才转发。
+     */
+    public static boolean effectiveEnabled(Context context, String name) {
+        return isSyncAllFocus(context) ? !isExplicitlyDisabled(context, name) : enabled(context, name);
+    }
+
     public static boolean isLiveEnabled(Context context) {
         return prefs(context).getBoolean(KEY_LIVE_ENABLED, true);
     }
@@ -664,7 +758,9 @@ public final class SourceSettings extends ContentProvider {
                     if (!validPackage(arg)) return result;
                     if (cachedCatalog == null) cachedCatalog = list(context);
                     Source known = cachedCatalog.get(arg);
-                    if (known == null && extras != null && extras.getBoolean("observed")) {
+                    String observedSid = extras == null ? null : extras.getString("sid", null);
+                    if (known == null && extras != null && extras.getBoolean("observed")
+                            && hasOfficialCard(context, observedSid)) {
                         JSONObject group = readGroup(context, OBSERVED);
                         try {
                             // 满员淘汰最早入册的一条（JSONObject 用 LinkedHashMap
@@ -674,6 +770,9 @@ public final class SourceSettings extends ContentProvider {
                             prefs(context).edit().putString("catalog." + OBSERVED, group.toString()).apply();
                             cachedCatalog = null;
                         } catch (JSONException ignored) { }
+                        if (observedSid != null && !observedSid.isEmpty()) {
+                            rememberPairing(context, observedSid, arg);
+                        }
                     }
                     result.putBoolean("liveEnabled", isLinkageEnabled(context) && isLiveEnabled(context));
                     result.putBoolean("syncAllFocus", isSyncAllFocus(context));
@@ -681,7 +780,8 @@ public final class SourceSettings extends ContentProvider {
                     result.putBoolean("syncCall", isSyncCall(context));
                     result.putBoolean("probe", prefs(context).getBoolean("live.probe", false));
                     result.putInt("categories", known == null ? 0 : known.categories);
-                    result.putBoolean("enabled", enabled(context, arg));
+                    // 生效态：全部应用模式下显式关闭=屏蔽，仅选中模式下才要求显式开启。
+                    result.putBoolean("enabled", effectiveEnabled(context, arg));
                     return result;
                 }
                 case "calendar_config":
@@ -813,23 +913,109 @@ public final class SourceSettings extends ContentProvider {
      * 已在任何分组的不重复入册，上限 512。
      */
     public static void markObservedLocal(Context context, String pkg, String label) {
+        markObservedLocal(context, pkg, label, null);
+    }
+
+    /**
+     * 带卡片身份的入册：顺手记录 sid→pkg 配对。upk 官方模板不含来源包名，
+     * 配对只能靠运行时数据事件（ui_data options 的 dataSourcePkgName）学习——
+     * 学到的配对是「应用名单 × 官方模板」两个目录的连接器，UI 用它给应用
+     * 标注「官方卡 N 张」徽标。
+     */
+    public static void markObservedLocal(Context context, String pkg, String label, String sid) {
         if (context == null || !validPackage(pkg)) return;
         try {
-            if (list(context).containsKey(pkg)) return;
-            JSONObject group = readGroup(context, OBSERVED);
-            // 满员淘汰最旧（插入序头部），新发现不被永久挡死。
-            while (group.length() >= 512) group.remove(group.keys().next());
-            String name = (label == null || label.isEmpty() || label.length() > 120) ? pkg : label;
-            group.put(pkg, name);
-            prefs(context).edit().putString("catalog." + OBSERVED, group.toString()).apply();
-            android.util.Log.i("SourceSettings", "observed local pkg=" + pkg + " label=" + name);
+            // 纵深防御：只登记真实安装的应用。正常链路的来源包名全部来自
+            // 系统实际推卡；伪造广播或卸载残留的包名（如调试期假包）不进名单、
+            // 不进 sid 配对表。
+            if (!isInstalled(context, pkg)) {
+                android.util.Log.i("SourceSettings", "observed skip (not installed) pkg=" + pkg);
+                return;
+            }
+            // 官方模板准入：「有的添加、没有的不添加」。卡片 serviceId 必须在
+            // upk 动态档案表里（=该卡有官方渲染模板、字段语义可精确映射）才
+            // 入册应用名单；无模板的降级文本卡来源不入册，避免名单被污染。
+            // sid 缺失（旧版宿主广播兼容）按放行处理。
+            if (!hasOfficialCard(context, sid)) {
+                android.util.Log.i("SourceSettings",
+                        "observed skip (no official card) pkg=" + pkg + " sid=" + sid);
+                return;
+            }
+            if (!list(context).containsKey(pkg)) {
+                JSONObject group = readGroup(context, OBSERVED);
+                // 满员淘汰最旧（插入序头部），新发现不被永久挡死。
+                while (group.length() >= 512) group.remove(group.keys().next());
+                String name = (label == null || label.isEmpty() || label.length() > 120) ? pkg : label;
+                group.put(pkg, name);
+                prefs(context).edit().putString("catalog." + OBSERVED, group.toString()).apply();
+                android.util.Log.i("SourceSettings", "observed local pkg=" + pkg + " label=" + name);
+            }
+            if (sid != null && !sid.isEmpty()) rememberPairing(context, sid, pkg);
         } catch (JSONException | RuntimeException error) {
             android.util.Log.w("SourceSettings", "markObservedLocal failed", error);
         }
     }
 
+    /** 官方卡 sid 集合缓存：档案 JSON 较大（113 卡），60 秒内不重复解析。 */
+    private static volatile java.util.Set<String> officialSids = null;
+    private static volatile long officialSidsAt = 0L;
+
+    /**
+     * 判断卡片是否拥有官方 upk 模板。档案由 UpkProfileScanner 扫描 ums
+     * 商店生成（同进程 prefs），模板更新后 60 秒内自动跟上。
+     */
+    private static boolean hasOfficialCard(Context context, String sid) {
+        if (sid == null || sid.isEmpty()) return true; // 无身份不拦（兼容旧宿主）
+        long now = System.currentTimeMillis();
+        java.util.Set<String> cached = officialSids;
+        if (cached == null || now - officialSidsAt > 60_000L) {
+            java.util.Set<String> sids = new java.util.HashSet<>();
+            try {
+                String json = context.getSharedPreferences("wristkit_upk", Context.MODE_PRIVATE)
+                        .getString("profiles", null);
+                if (json != null) {
+                    JSONObject root = new JSONObject(json);
+                    java.util.Iterator<String> keys = root.keys();
+                    while (keys.hasNext()) sids.add(keys.next());
+                }
+            } catch (JSONException | RuntimeException ignored) {
+                // 档案缺失时放行：扫描器还没跑过（首启）不该挡住来源发现。
+            }
+            officialSids = sids;
+            officialSidsAt = now;
+            return sids.contains(sid);
+        }
+        return cached.contains(sid);
+    }
+
+    /** sid→pkg 配对落盘（上限 256 条，超过丢最旧）。 */
+    private static void rememberPairing(Context context, String sid, String pkg) {
+        try {
+            JSONObject pairs = new JSONObject(
+                    prefs(context).getString("sid_pairs", "{}"));
+            if (pkg.equals(pairs.optString(sid, ""))) return;
+            while (pairs.length() >= 256) pairs.remove(pairs.keys().next());
+            pairs.put(sid, pkg);
+            prefs(context).edit().putString("sid_pairs", pairs.toString()).apply();
+        } catch (JSONException | RuntimeException error) {
+            android.util.Log.w("SourceSettings", "rememberPairing failed", error);
+        }
+    }
+
     private static boolean validPackage(String name) {
         return name != null && name.length() <= 180 && name.matches("[A-Za-z][A-Za-z0-9_.]+");
+    }
+
+    /** 包名是否真实安装在系统上（防伪造来源污染名单）。 */
+    private static boolean isInstalled(Context context, String pkg) {
+        try {
+            context.getPackageManager().getPackageInfo(pkg, 0);
+            return true;
+        } catch (android.content.pm.PackageManager.NameNotFoundException missing) {
+            return false;
+        } catch (RuntimeException error) {
+            return true; // pm 异常不误拦真实来源
+        }
     }
 
     @Override public Cursor query(Uri uri, String[] p, String s, String[] a, String sort) { return null; }

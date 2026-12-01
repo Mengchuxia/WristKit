@@ -159,10 +159,8 @@ private fun LinkageBetaDialog(show: Boolean, onCancel: () -> Unit, onConfirm: ()
         Text(
             text = "仅供尝鲜。需要已 Root 且框架可用的小米系（HyperOS）或 ColorOS 系（OPPO / OnePlus / realme）手机，" +
                 "并通过 LSPosed 启用模块。当前在 FIT 5 Pro 上验证。\n\n" +
-                "• 实况窗：小米走超级岛，ColorOS 16 及以上走流体云（Android 16 原生 Live Updates）。" +
-                "需开启华为运动健康的通知使用权，具体应用与场景需实测。\n" +
-                "• 勿扰联动与闹钟联动目前仅小米系提供；OPPO 系实测无法可靠捕获闹钟响铃、" +
-                "勿扰双向同步也未跑通，因此不展示对应入口。",
+                "• 需要开启华为运动健康的通知使用权。\n" +
+                "• 勿扰联动与闹钟联动目前仅小米系提供，OPPO 系不展示对应入口。",
             style = MiuixTheme.textStyles.body2,
             modifier = Modifier.weight(1f, fill = false).verticalScroll(rememberScrollState())
         )
@@ -245,7 +243,10 @@ private fun SuperIslandLiveSubTab(
     val hasSystemCatalog = remember(allSources) { SourceSettings.hasXiaomiCatalog(context) }
     val isColoros = remember { PlatformProfile.family() == PlatformProfile.Family.COLOROS }
     // 选项按机型能力显隐，而不是摆一个永远拿不到数据的开关。
+    // ColorOS 的系统电话未接入流体云，通话实况未验证且与华为健康自带的
+    // 来电提醒重叠——入口按平台隐藏（小米超级岛通话卡语义契合，保留）。
     val supportsMediaLive = remember { PlatformProfile.supportsMediaLive() }
+    val supportsCallLive = remember { PlatformProfile.supportsCallLive() }
     val supportsCatalog = remember { PlatformProfile.hasSourceCatalog() }
     val livePlatformName = if (isColoros) "流体云" else "超级岛"
 
@@ -294,23 +295,43 @@ private fun SuperIslandLiveSubTab(
             ) {
                 SuperSwitch(
                     title = "启用实况窗",
-                    summary = "将${livePlatformName}通知转换为手表实况窗",
+                    summary = "把${livePlatformName}卡片转译成手表实况窗",
                     checked = liveEnabled,
                     onCheckedChange = {
                         liveEnabled = it
                         SourceSettings.setLiveEnabled(context, it)
                     }
                 )
-                SuperSwitch(
-                    title = if (isColoros) "同步全部流体云应用" else "同步全部超级岛应用",
-                    summary = if (syncAllFocus) "自动同步所有${livePlatformName}通知" else "仅同步白名单已选应用",
-                    checked = syncAllFocus,
-                    enabled = liveEnabled,
-                    onCheckedChange = {
-                        syncAllFocus = it
-                        SourceSettings.setSyncAllFocus(context, it)
-                    }
+                // 同步范围：二选一，比开关更直观——用户一眼知道当前生效模式。
+                Text(
+                    text = "同步范围",
+                    style = MiuixTheme.textStyles.subtitle,
+                    color = MiuixTheme.colorScheme.onSurface,
+                    modifier = Modifier.padding(start = 16.dp, end = 16.dp, top = 12.dp)
                 )
+                Spacer(Modifier.height(8.dp))
+                MiuixBlueTabRow(
+                    tabs = listOf("全部应用", "仅选中应用"),
+                    selectedIndex = if (syncAllFocus) 0 else 1,
+                    onSelected = { idx ->
+                        syncAllFocus = idx == 0
+                        SourceSettings.setSyncAllFocus(context, syncAllFocus)
+                    },
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 16.dp)
+                )
+                Text(
+                    text = if (syncAllFocus) {
+                        "名单内的应用产生卡片即同步，无需逐个勾选；关掉某个开关 = 屏蔽该应用"
+                    } else {
+                        "只同步「选择应用」里勾选的应用，其余忽略"
+                    },
+                    style = MiuixTheme.textStyles.body2,
+                    color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
+                    modifier = Modifier.padding(start = 16.dp, end = 16.dp, top = 6.dp)
+                )
+                Spacer(Modifier.height(4.dp))
                 if (supportsMediaLive) {
                     SuperSwitch(
                         title = "媒体播放实况",
@@ -323,27 +344,17 @@ private fun SuperIslandLiveSubTab(
                         }
                     )
                 }
-                SuperSwitch(
-                    title = "通话状态实况",
-                    checked = syncCall,
-                    enabled = liveEnabled,
-                    onCheckedChange = {
-                        syncCall = it
-                        SourceSettings.setSyncCall(context, it)
-                    }
-                )
-                Text(
-                    text = "刷新节奏\n" +
-                        "• 只在内容真正变化时更新：标题、状态、进度一变立刻推，内容不变就不推，" +
-                        "与${livePlatformName}自己的下发节奏一致。\n" +
-                        "• 倒计时和秒表不显示会走的秒数，改写固定时刻（如「预计 14:32 结束」" +
-                        "「22:15 起」）。手表拿到的是静态文字、不会自己跳秒，" +
-                        "而固定时刻渲染一次就永久正确，所以这类卡片全程只推一两次；" +
-                        "进入最后一分钟会再提示一次「即将结束」。",
-                    style = MiuixTheme.textStyles.body2,
-                    color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
-                    modifier = Modifier.padding(start = 16.dp, end = 16.dp, top = 4.dp, bottom = 12.dp)
-                )
+                if (supportsCallLive) {
+                    SuperSwitch(
+                        title = "通话状态实况",
+                        checked = syncCall,
+                        enabled = liveEnabled,
+                        onCheckedChange = {
+                            syncCall = it
+                            SourceSettings.setSyncCall(context, it)
+                        }
+                    )
+                }
             }
             Spacer(Modifier.height(12.dp))
         }
@@ -356,8 +367,12 @@ private fun SuperIslandLiveSubTab(
                     .padding(horizontal = 12.dp)
             ) {
                 SuperArrow(
-                    title = "应用白名单",
-                    summary = "已选 $checkedCount / ${allSources.size}",
+                    title = "选择应用",
+                    summary = if (syncAllFocus) {
+                        "默认同步全部，关掉某个开关 = 屏蔽该应用"
+                    } else {
+                        "已选 $checkedCount / ${allSources.size} 个 · 打开开关 = 转发"
+                    },
                     onClick = onOpenIslandSources
                 )
                 if (supportsCatalog) {
@@ -382,29 +397,27 @@ internal fun SuperIslandSourcesSubPage(
     val context = LocalContext.current
     var searchQuery by remember { mutableStateOf("") }
     var selectedFilter by remember { mutableIntStateOf(0) }
-    var catalogTick by remember { mutableIntStateOf(0) }
     val enabledMap = remember { mutableStateMapOf<String, Boolean>() }
 
-    val allSources = remember(catalogTick) {
+    val allSources = remember {
         val collator = Collator.getInstance(Locale.SIMPLIFIED_CHINESE)
         val list = SourceSettings.list(context).values.sortedWith { a, b ->
             collator.compare(a.title, b.title)
         }
         list.forEach { src ->
-            enabledMap[src.pkg] = SourceSettings.enabled(context, src.pkg)
+            // 显示生效态：全部应用模式下「从未设置」按开启显示（默认转发），
+            // 用户关掉后才显示关闭——开关状态和实际转发行为保持一致。
+            enabledMap[src.pkg] = SourceSettings.effectiveEnabled(context, src.pkg)
         }
         list
     }
 
-    LaunchedEffect(Unit) {
-        catalogTick++
-    }
-
     // 分类标签按平台改名：小米叫超级岛，ColorOS 叫流体云；媒体分类两个平台都可用。
     val isColoros = remember { PlatformProfile.family() == PlatformProfile.Family.COLOROS }
-    val liveName = if (isColoros) "流体云" else "超级岛"
-    val filterTabs = remember(liveName) {
-        listOf("全部", "已启用", liveName, "媒体")
+    // 官方模板适配全自动（后台建档+配对），不是用户可操作的选项——徽标与
+    // 「官方模板」筛选都不展示；用户可感知的只有内容类型（媒体/通话）。
+    val filterTabs = remember {
+        listOf("全部", "已启用", "媒体")
     }
     val filteredSources = remember(allSources, searchQuery, selectedFilter, enabledMap.toMap()) {
         val q = searchQuery.trim().lowercase(Locale.ROOT)
@@ -414,8 +427,7 @@ internal fun SuperIslandSourcesSubPage(
                 || src.pkg.lowercase(Locale.ROOT).contains(q)
             val matchFilter = when (selectedFilter) {
                 1 -> enabledMap[src.pkg] == true
-                2 -> (src.categories and (SourceSettings.FOCUS or SourceSettings.OBSERVED)) != 0
-                3 -> (src.categories and (SourceSettings.MEDIA or SourceSettings.CALL)) != 0
+                2 -> (src.categories and (SourceSettings.MEDIA or SourceSettings.CALL)) != 0
                 else -> true
             }
             matchQuery && matchFilter
@@ -425,7 +437,7 @@ internal fun SuperIslandSourcesSubPage(
     val totalChecked = enabledMap.values.count { it }
 
     CollapsingPage(
-        title = "应用白名单",
+        title = "选择应用",
         onBack = onBack
     ) { insets, scrollModifier ->
         LazyColumn(
@@ -458,7 +470,7 @@ internal fun SuperIslandSourcesSubPage(
                         horizontalArrangement = Arrangement.spacedBy(10.dp)
                     ) {
                         ActionButton(
-                            text = "全选当前",
+                            text = "全选（${filteredSources.size}）",
                             enabled = filteredSources.isNotEmpty(),
                             onClick = {
                                 filteredSources.forEach { s ->
@@ -469,7 +481,7 @@ internal fun SuperIslandSourcesSubPage(
                             modifier = Modifier.weight(1f)
                         )
                         ActionButton(
-                            text = "清空当前",
+                            text = "清空",
                             enabled = filteredSources.isNotEmpty(),
                             onClick = {
                                 filteredSources.forEach { s ->
@@ -478,6 +490,14 @@ internal fun SuperIslandSourcesSubPage(
                                 }
                             },
                             modifier = Modifier.weight(1f)
+                        )
+                    }
+                    if (filteredSources.size < allSources.size) {
+                        Text(
+                            text = "按钮作用于当前筛选出的 ${filteredSources.size} 个应用",
+                            style = MiuixTheme.textStyles.body2,
+                            color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
+                            modifier = Modifier.padding(top = 6.dp)
                         )
                     }
                 }
@@ -496,16 +516,23 @@ internal fun SuperIslandSourcesSubPage(
                         BasicComponent(
                             title = "暂无匹配应用",
                             summary = if (isColoros) {
-                                "请更换搜索关键词；流体云来源由系统在应用首次推卡时自动登记"
+                                "请更换搜索关键词"
                             } else {
                                 "请更换搜索关键词或在上一页刷新系统超级岛名单"
                             }
                         )
                     } else {
                         filteredSources.forEach { src ->
+                            // 行摘要：内容类型（媒体/通话）+ 包名。官方模板适配
+                            // 全自动，不是用户可感知的信息，不展示徽标。
+                            val summary = buildString {
+                                val category = categoryBadge(src.categories)
+                                if (category.isNotEmpty()) append(category).append(" · ")
+                                append(src.pkg)
+                            }
                             SuperSwitch(
                                 title = src.title,
-                                summary = "${categoryBadge(src.categories, liveName)} · ${src.pkg}",
+                                summary = summary,
                                 checked = enabledMap[src.pkg] == true,
                                 onCheckedChange = { next ->
                                     enabledMap[src.pkg] = next
@@ -762,13 +789,15 @@ private fun DndPassPickerDialog(
     }
 }
 
-private fun categoryBadge(categories: Int, liveName: String = "超级岛"): String {
+/**
+ * 内容类型徽标：媒体/通话。发现渠道（自动发现/系统登记）不再展示——
+ * 名单准入本身已保证列表里都是有官方模板的应用，渠道信息没有用户价值。
+ */
+private fun categoryBadge(categories: Int): String {
     val parts = mutableListOf<String>()
-    if ((categories and SourceSettings.FOCUS) != 0) parts.add(liveName)
     if ((categories and SourceSettings.MEDIA) != 0) parts.add("媒体")
     if ((categories and SourceSettings.CALL) != 0) parts.add("通话")
-    if (parts.isEmpty() && (categories and SourceSettings.OBSERVED) != 0) parts.add("已捕获")
-    return if (parts.isEmpty()) "通用" else parts.joinToString(" · ")
+    return parts.joinToString(" · ")
 }
 
 internal fun openXiaomiFocusSettings(context: Context) {

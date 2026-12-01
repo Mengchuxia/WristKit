@@ -171,6 +171,9 @@ private fun formatReportWithSettings(
     val linksUsable = supported && linkageEnabled && state.rootAvailable
     val dateFormat = java.text.SimpleDateFormat("yyyy-MM-dd HH:mm:ss.SSS", java.util.Locale.US)
     fun has(code: String) = processEvents.any { it.code == code }
+    // 平台措辞：小米=超级岛/通知管理，ColorOS=流体云/系统界面。
+    val liveName = if (PlatformProfile.hasSourceCatalog()) "超级岛" else "流体云"
+    val sourceScopeName = if (PlatformProfile.hasSourceCatalog()) "通知管理" else "系统界面"
 
     appendLine("WristTrim Diagnostic Report · 腕刻诊断")
     appendLine("格式 3 | 腕刻 v${ConfigStore.APP_VERSION_NAME} (${ConfigStore.APP_VERSION_CODE}) | ${dateFormat.format(java.util.Date(now))}")
@@ -245,7 +248,7 @@ private fun formatReportWithSettings(
                     if (has("DND_READY")) "观察器已安装，当前窗口未收到可确认的手表状态。"
                     else "尚无手表勿扰观察器就绪证据。")
             })
-            appendLine("超级岛 → 手表实况窗 · " + when {
+            appendLine("$liveName → 手表实况窗 · " + when {
                 !liveEnabled -> "实况窗开关关闭。"
                 sdk < 33 -> "需要 Android 13 或以上。"
                 !state.healthNotificationListenerEnabled -> "华为运动健康缺少通知使用权。"
@@ -256,7 +259,11 @@ private fun formatReportWithSettings(
                     else "尚无通知监听已连接证据。")
             })
             if (liveEnabled && scopeKnown && !state.lsposed.scopedNotification) {
-                appendLine("  超级岛来源列表 · 未勾选通知管理作用域，系统来源列表采集可能不全。")
+                if (PlatformProfile.hasSourceCatalog()) {
+                    appendLine("  超级岛来源列表 · 未勾选通知管理作用域，系统来源列表采集可能不全。")
+                } else {
+                    appendLine("  流体云来源采集 · 未勾选系统界面作用域，卡片解码探针无法工作。")
+                }
             }
         }
     }
@@ -270,7 +277,7 @@ private fun formatReportWithSettings(
     }
     appendLine("运行形态=$mode Root=${state.rootAvailable} 用户空间=$userId SDK=$sdk 品牌=$brand")
     appendLine("宿主版本=${state.hostVersionName} 精确适配=${state.hostVersionMatched} 挂载记录=${snapshot.hookPid?.let { "$it ${snapshot.hookStatus}" } ?: "无有效记录"}")
-    appendLine("LSPosed=${state.lsposed.state} 运动健康=${state.lsposed.scopedHealth} 时钟=${state.lsposed.scopedClock} 通知管理=${state.lsposed.scopedNotification} 日历=${state.lsposed.scopedCalendar}")
+    appendLine("LSPosed=${state.lsposed.state} 运动健康=${state.lsposed.scopedHealth} 时钟=${state.lsposed.scopedClock} $sourceScopeName=${state.lsposed.scopedNotification} 日历=${state.lsposed.scopedCalendar}")
     appendLine("精简=$trimEnabled 已有规则配置=${state.trimConfigExists} 已有内页配置=${state.detailPrefsExists}")
     appendLine("联动=$linkageEnabled 时钟=$clockEnabled 日历=$calendarEnabled 勿扰=$dndEnabled 实况窗=$liveEnabled")
     appendLine("运动健康通知使用权=${state.healthNotificationListenerEnabled} 助手勿扰权限=${state.dndPolicyGranted}")

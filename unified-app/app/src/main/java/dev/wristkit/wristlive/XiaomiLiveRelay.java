@@ -131,6 +131,49 @@ final class XiaomiLiveRelay {
     static void applyPushed(Bundle config) {
         if (config == null) return;
         pushed = new Bundle(config);
+        // upk 官方卡包档案（运行时扫描产物）：随配置推送热加载进内存映射表。
+        String profiles = config.getString("profiles");
+        if (profiles != null && !profiles.isEmpty()) applyDynamicProfiles(profiles);
+        // 推送即落盘：界面广播是最可靠、往往是 ColorOS 上唯一可达的配置通道，
+        // 却原来不进离线缓存——宿主进程一重启 pushed 丢失，若此刻模块进程
+        // 又被冻结（Provider 不可达），名单查询只能回退旧缓存，新勾选的应用
+        // 全部被拦（淘宝闪购 me.ele 实测漏推）。现在每次推送同步刷新全量缓存。
+        Context host = currentAppContext();
+        if (host != null) cacheSettings(host, "push", config);
+    }
+
+    /**
+     * 动态卡包档案（serviceId → {title|body|progress 候选序}），来自 WristKit 侧
+     * root 扫描 ums 官方 upk 模板的槽位绑定。查询优先级最高：模板是官方钦定的
+     * 字段语义，且随模板版本更新自动重扫，不需要随版本写死。
+     */
+    private static final java.util.Map<String, String[]> DYNAMIC_PROFILES =
+            new java.util.HashMap<>();
+
+    /** 解析档案 JSON 并替换内存表；格式非法时保留旧表。 */
+    static void applyDynamicProfiles(String json) {
+        if (json == null || json.isEmpty()) return;
+        try {
+            JSONObject root = new JSONObject(json);
+            java.util.Map<String, String[]> table = new java.util.HashMap<>();
+            java.util.Iterator<String> sids = root.keys();
+            while (sids.hasNext()) {
+                String sid = sids.next();
+                JSONObject card = root.optJSONObject(sid);
+                if (card == null) continue;
+                String title = card.optString("t", "");
+                String body = card.optString("b", "");
+                String progress = card.optString("p", "");
+                if (title.isEmpty() && body.isEmpty() && progress.isEmpty()) continue;
+                table.put(sid, new String[]{title, body, progress});
+            }
+            if (table.isEmpty()) return;
+            DYNAMIC_PROFILES.clear();
+            DYNAMIC_PROFILES.putAll(table);
+            Log.i(TAG, "dynamic profiles loaded cards=" + table.size());
+        } catch (JSONException | RuntimeException error) {
+            Log.w(TAG, "dynamic profiles parse failed", error);
+        }
     }
 
     private static final class ActiveEntry {
@@ -209,14 +252,24 @@ final class XiaomiLiveRelay {
         }
 
         boolean isFocus = focusLike;
+        // 场景代发卡（京东/美团/饿了么）的通知载体是 sceneservice 的壳子，但勾选开关
+        // 挂在真实业务应用名下。门控必须用真实来源包名判——否则用户关掉京东的开关
+        // 也拦不住京东卡（壳子通知的 source 是 com.coloros.sceneservice）。
+        String gatePkg = source;
+        if (RENDER_SOURCE.equals(source)) {
+            String gateSid = fluidServiceId(notification);
+            if (gateSid == null) gateSid = taggedServiceId(notification);
+            String real = gateSid == null ? null : renderSourceMap.get(gateSid);
+            if (real != null) gatePkg = real;
+        }
         Bundle observed = new Bundle();
         if (isFocus) {
             observed.putBoolean("observed", true);
-            observed.putString("label", appLabel(host, source));
+            observed.putString("label", appLabel(host, gatePkg));
         }
         Bundle settings;
         try {
-            settings = resolveSettings(host, source, observed);
+            settings = resolveSettings(host, gatePkg, observed);
             if (settings == null) {
                 LinkageDiagnostics.mark("LIVE_PROVIDER_UNAVAILABLE");
                 Log.w(TAG, "Settings provider unreachable from " + Process.myPid());
@@ -233,21 +286,23 @@ final class XiaomiLiveRelay {
         }
         LinkageDiagnostics.mark("LIVE_SOURCE_OBSERVED");
         if (settings.getBoolean("probe", false)) {
-            Log.i(TAG, "probe reachable src=" + source + " live=" + settings.getBoolean("liveEnabled", false));
+            Log.i(TAG, "probe reachable src=" + gatePkg + " live=" + settings.getBoolean("liveEnabled", false));
         }
+        // enabled 已是生效态（全部应用模式下显式关闭=屏蔽，见 perSource），
+        // 不再需要 || syncAllFocus 兜底。
         boolean pkgEnabled = settings.getBoolean("enabled", false);
         boolean syncAllFocus = settings.getBoolean("syncAllFocus", false);
         boolean syncMedia = settings.getBoolean("syncMedia", false);
         boolean syncCall = settings.getBoolean("syncCall", false);
         int categories = settings.getInt("categories", 0);
 
-        boolean allowFocus = focusLike && (pkgEnabled || syncAllFocus);
+        boolean allowFocus = focusLike && pkgEnabled;
         boolean allowMedia = media && syncMedia && (pkgEnabled || (categories & SourceSettings.MEDIA) != 0);
         boolean allowCall = call && syncCall && (pkgEnabled || (categories & SourceSettings.CALL) != 0);
 
         if (!allowFocus && !allowMedia && !allowCall) {
             if (settings.getBoolean("probe", false)) {
-                Log.i(TAG, "probe filtered src=" + source + " focus=" + focusLike
+                Log.i(TAG, "probe filtered src=" + gatePkg + " focus=" + focusLike
                         + " media=" + media + " call=" + call
                         + " pkg=" + pkgEnabled + " all=" + syncAllFocus);
             }
@@ -467,7 +522,7 @@ final class XiaomiLiveRelay {
                 // dataSourcePkgName（数据源头业务应用），第一次卡片出现
                 // 就是唯一发现时机——顺手入册 OBSERVED 并修正渲染卡归属。
                 learnRenderSource(sid, pkg);
-                markObserved(pkg);
+                markObserved(pkg, sid);
             }
             if (!uiData.isEmpty() && !sid.isEmpty()) {
                 applyUiData(sid, uiData);
@@ -644,7 +699,11 @@ final class XiaomiLiveRelay {
         } catch (JSONException | RuntimeException error) {
             return;
         }
-        String[] mapped = mapUiData(ui);
+        // 字段档案优先（字段级对齐）：档案来自 upk 渲染模板的槽位绑定解析，
+        // 是应用的官方语义。命中即按候选序精确取值，不再依赖键名关键词猜测，
+        // 也不受 JSON 键序影响。未收录的应用退回 mapUiData 启发式兜底。
+        String[] mapped = mapByProfile(serviceId, renderSource(serviceId), ui);
+        if (mapped == null) mapped = mapUiData(ui);
         if (mapped == null) return;
         String title = mapped[0];
         String body = mapped[1];
@@ -663,12 +722,122 @@ final class XiaomiLiveRelay {
      *   <li>兜底：任何非模板、非纯数值字符串值。
      * </ol>
      */
+    /**
+     * 字段档案（字段级对齐）：应用 → {标题/正文/进度的候选字段序}。
+     *
+     * <p>候选序来自该应用 upk 渲染模板的槽位绑定解析（模板里
+     * {@code "value":"{{capsuleTitle}}"} / {@code "percent":"{{currentProgress}}"}
+     * 就是官方语义，不是猜测）。候选序按用户视角的信息层级排列：
+     * 胶囊区（最浓缩）→ 卡片区 → 状态行；取第一个有实际内容的字段。
+     * showX / isShowX 开关、图片 src、按钮/语音字段不进候选——模板里它们
+     * 绑的是 shown/src 槽，不是文本/进度槽。
+     *
+     * <p>未收录的应用走 {@link #mapUiData} 启发式；之后从新应用的 upk
+     * 模板解析出绑定即可补录一行，无需改映射逻辑。
+     */
+    private static final java.util.Map<String, String[]> FIELD_PROFILES = new java.util.HashMap<>();
+
+    /**
+     * serviceId 主档案：键是 upk 卡包 config.json 的 identifier.id（官方卡身份，
+     * 比 dataSourcePkgName 更精确——同一 app 可发多种卡，且场景代发卡的归属包名
+     * 未必实测过）。候选序来自设备 ums 商店对应卡包 pages 槽位绑定的实解：
+     * title/percent 是官方钦定槽位，顺序按信息层级（胶囊→大卡→中卡→辅助）。
+     */
+    private static final java.util.Map<String, String[]> SERVICE_PROFILES = new java.util.HashMap<>();
+
+    static {
+        String[] fulfillment = new String[]{
+                "capsuleTitle|cardTitle|middleCardStatus|cardStatus|fluidTitle",
+                "capsuleContent|cardContent|middleCardStatusDesc|cardStatusDesc|fluidContent",
+                "currentProgress|middleCardProgress|fluidProgress",
+        };
+        // 新版饿了么履约卡（536878973，url=com.coloros.take.out.newEleme.v3）
+        SERVICE_PROFILES.put("536878973", fulfillment);
+        // 淘宝闪购履约卡（536878642）——与饿了么同一模板结构，实测数据源也是 me.ele
+        SERVICE_PROFILES.put("536878642", fulfillment);
+        // 美团外卖订单进度（536878010）：注意字段名差异 currProgress/fluidPercent
+        SERVICE_PROFILES.put("536878010", new String[]{
+                "capsuleTitle|cardTitle|middleCardStatus|cardStatus",
+                "capsuleCardStatus|cardContent|cardStatusDesc|middleCardStatusDesc",
+                "currProgress|middleCardProgress|fluidPercent",
+        });
+        // 京东外卖订单进度（536878631）：唯一进度槽是 fluidPercent（官方模板如此）；
+        // 文本槽只有状态与预计送达，没有独立胶囊正文
+        SERVICE_PROFILES.put("536878631", new String[]{
+                "capsuleTitle|cardStatus",
+                "capsuleCardStatus|cardStatusDesc|projected|deliver",
+                "fluidPercent",
+        });
+        // 拼好饭外卖进度（536879078）：胶囊左右双槽 + 大卡
+        SERVICE_PROFILES.put("536879078", new String[]{
+                "capsuleTextLeft|bigCardTitle",
+                "capsuleTextRight|bigCardDescription|legacyText",
+                "fluidPercent",
+        });
+        // 高德导航（536879184）：primaryInfo=导航主体（下一路口），percent 是唯一进度
+        SERVICE_PROFILES.put("536879184", new String[]{
+                "primaryInfo",
+                "secondaryInfo|rightInfo",
+                "percent",
+        });
+
+        // 淘宝闪购（新版饿了么履约卡 1.1.18，pages/index.json 实解）：
+        // compact.leading={{capsuleTitle}} compact.trailing={{capsuleContent}}
+        // expanded.percent={{currentProgress}} 中卡 percent={{middleCardProgress}}
+        // fluid.percent={{fluidProgress}}
+        FIELD_PROFILES.put("me.ele", fulfillment);
+    }
+
+    /**
+     * 按字段档案精确取值；查询链：动态表（root 扫描 upk 官方模板，随推送热更新）
+     * → 静态表（serviceId 主键）→ 静态表（pkg 兜底）。均未命中返回 null（调用方退启发式）。
+     * 返回 {title, body, progress}，与 {@link #mapUiData} 同构。
+     */
+    private static String[] mapByProfile(String serviceId, String pkg, JSONObject ui) {
+        String[] profile = serviceId == null ? null : DYNAMIC_PROFILES.get(serviceId);
+        if (profile == null) profile = serviceId == null ? null : SERVICE_PROFILES.get(serviceId);
+        if (profile == null) profile = pkg == null ? null : FIELD_PROFILES.get(pkg);
+        if (profile == null) return null;
+        String title = profileValue(ui, profile[0]);
+        String body = profileValue(ui, profile[1]);
+        if (title == null && body == null) return null;
+        int progress = -1;
+        for (String field : profile[2].split("\\|")) {
+            String value = ui.optString(field, "").trim();
+            if (value.isEmpty()) continue;
+            try {
+                double n = Double.parseDouble(value);
+                if (n >= 0 && n <= 1.0) n *= 100;
+                if (n >= 0 && n <= 100) {
+                    progress = (int) Math.round(n);
+                    break;
+                }
+            } catch (NumberFormatException ignored) {
+            }
+        }
+        return new String[]{title == null ? "" : title,
+                body == null ? "" : body, String.valueOf(progress)};
+    }
+
+    /** 按候选序取第一个有效文本：非空、非模板引用、非纯数值读数。 */
+    private static String profileValue(JSONObject ui, String candidates) {
+        for (String field : candidates.split("\\|")) {
+            String value = ui.optString(field, "").trim();
+            if (value.isEmpty()) continue;
+            if (value.contains("$t(") || value.contains("$r(")) continue;
+            if (value.matches("[\\d:.\\- ]+")) continue;
+            return value;
+        }
+        return null;
+    }
+
     private static String[] mapUiData(JSONObject ui) {
         String title = null;
         String lcTitle = null;
         String body = null;
         String lcBody = null;
         int progress = -1;
+        int progressRank = -1;
         java.util.Iterator<String> keys = ui.keys();
         while (keys.hasNext()) {
             String key = keys.next();
@@ -681,13 +850,23 @@ final class XiaomiLiveRelay {
             // 进度：progress/percent 数值（实测京东 progress=75.0、饿了么 currentProgress=100.0，
             // 均为 0-100 浮点）。排除布尔开关类字段——isShowFluidProgress/isShowCardProgress
             // 这类 0/1 标志也含 "progress"，不能当进度值读。
+            // 同一张卡的 ui_data 可能带多个进度字段，语义可信度不同：按
+            // progressRank 取最高优先级，而不是按 JSON 键序后者覆盖前者
+            // （实测淘宝闪购 currentProgress=75 被后面的 fluidProgress=50 覆盖——
+            // 50 只是 ColorOS 胶囊环的示意值，不是订单进度）。
             if ((lower.contains("progress") || lower.contains("percent"))
                     && !lower.startsWith("is")
                     && !lower.contains("show")) {
                 try {
                     double n = Double.parseDouble(value.trim());
                     if (n >= 0 && n <= 1.0) n *= 100;
-                    if (n >= 0 && n <= 100) progress = (int) Math.round(n);
+                    if (n >= 0 && n <= 100) {
+                        int rank = progressRank(lower);
+                        if (rank > progressRank) {
+                            progressRank = rank;
+                            progress = (int) Math.round(n);
+                        }
+                    }
                 } catch (NumberFormatException ignored) {
                 }
                 continue;
@@ -701,13 +880,20 @@ final class XiaomiLiveRelay {
                 continue;
             }
             // 标题类字段
-            if (lower.contains("desc") || lower.contains("title") || lower.contains("name")) {
+            if (lower.contains("title") || lower.contains("name")) {
                 if (lc && lcTitle == null) lcTitle = value;
                 else if (title == null) title = value;
                 continue;
             }
-            // 正文类字段
-            if (body == null && (lower.contains("content") || lower.contains("status")
+            // status 是状态主体（"骑士正在送货"），优先做标题；desc 是状态描述
+            // （"预计8分钟送达"），做正文——两者反着映射会标题/正文倒置
+            // （实测淘宝闪购中卡 middleCardStatus / middleCardStatusDesc）。
+            if (lower.contains("status")) {
+                if (title == null) title = value;
+                else if (body == null) body = value;
+                continue;
+            }
+            if (body == null && (lower.contains("content") || lower.contains("desc")
                     || lower.contains("voice") || lower.contains("sub"))) {
                 body = value;
             }
@@ -720,7 +906,26 @@ final class XiaomiLiveRelay {
                 String.valueOf(progress)};
     }
 
+    /**
+     * 进度字段语义优先级：数值越大越可信。
+     *
+     * <ul>
+     *   <li>{@code currentProgress}（4）——真实订单/任务进度，业务数据源上报；</li>
+     *   <li>{@code middleCardProgress} / {@code cardProgress}（3）——卡片形态展示进度，跟随真实值；</li>
+     *   <li>其余 progress/percent 类（2）——通用兜底（京东 {@code progress} 即真实值）；</li>
+     *   <li>{@code fluidProgress}（1）——ColorOS 流体云胶囊环的示意刻度，实测恒为
+     *       50（胶囊只表达「进行中一半」），不反映真实进度。</li>
+     * </ul>
+     */
+    private static int progressRank(String lower) {
+        if (lower.equals("currentprogress")) return 4;
+        if (lower.equals("middlecardprogress") || lower.equals("cardprogress")) return 3;
+        if (lower.equals("fluidprogress")) return 1;
+        return 2;
+    }
+
     private void applyViewText(String raw, String serviceId, int progress) {
+        ensureRenderMapRestored();
         String[] parts = splitViewText(raw);
         if (parts == null) return;
         String title = parts[0];
@@ -769,13 +974,25 @@ final class XiaomiLiveRelay {
                 } else if (!adoptable) {
                     // 没有壳子卡可以接管，也没有通知载体——直接建渲染卡。
                     // 不等定时器：「文本变了才广播」，这一次广播就是触发点。
-                    if (looksLikeMedia(raw) && !mediaLiveAllowed(serviceId)) {
+                    boolean mediaCard = looksLikeMedia(raw);
+                    if (mediaCard && !mediaLiveAllowed(serviceId)) {
                         // 媒体卡（标题|作者|当前|总长）走 media.seedling.client，没有通知。
                         // 用户在「媒体播放实况」里勾选后才转发；未勾选时保持跳过。
                         Long lastLog = pendingViewLogAt.get(serviceId);
                         if (lastLog == null || nowHeld - lastLog >= 60_000L) {
                             pendingViewLogAt.put(serviceId, nowHeld);
                             Log.i(TAG, "media card skipped sid=" + serviceId + " raw=" + raw);
+                        }
+                        return;
+                    }
+                    // 非媒体卡按应用名单门控（跳转服务卡的屏蔽开关就在这里生效）。
+                    // 媒体卡不走名单——它没有业务应用包名，由上面的 mediaLiveAllowed 专管。
+                    if (!mediaCard && !renderAllowed(serviceId)) {
+                        Long lastLog = pendingViewLogAt.get(serviceId);
+                        if (lastLog == null || nowHeld - lastLog >= 60_000L) {
+                            pendingViewLogAt.put(serviceId, nowHeld);
+                            Log.i(TAG, "render card filtered by app list sid=" + serviceId
+                                    + " source=" + renderSource(serviceId) + " raw=" + raw);
                         }
                         return;
                     }
@@ -954,6 +1171,13 @@ final class XiaomiLiveRelay {
         return RENDER_SOURCE;
     }
 
+    /** 学到的 sid↔pkg 配对已持久化，宿主重启后从这里回放进内存表（实例入口）。 */
+    private void ensureRenderMapRestored() {
+        if (renderMapRestored) return;
+        Context context = hostContext != null ? hostContext : currentAppContext();
+        if (context != null) restoreRenderMap(context);
+    }
+
     /** serviceId → 真实来源包名。通知通路和 DSL 探针都会往这里写。 */
     private static final java.util.Map<String, String> renderSourceMap = new LinkedHashMap<>();
     /** serviceId → 强制 event（测试直通，见 applySeedling 的 liveEvent 字段）。 */
@@ -966,10 +1190,75 @@ final class XiaomiLiveRelay {
         renderSourceMap.put("536878631", "com.jingdong.app.mall");
     }
 
-    private static void learnRenderSource(String serviceId, String pkg) {
+    /** sid↔pkg 配对已从宿主 prefs 回放过（进程生命周期一次）。 */
+    private static volatile boolean renderMapRestored;
+
+    private void learnRenderSource(String serviceId, String pkg) {
         if (serviceId == null || pkg == null || pkg.isEmpty()) return;
         if (RENDER_SOURCE.equals(pkg)) return;
-        renderSourceMap.put(serviceId, pkg);
+        synchronized (renderSourceMap) {
+            if (pkg.equals(renderSourceMap.get(serviceId))) return;
+            renderSourceMap.put(serviceId, pkg);
+        }
+        // 配对持久化：serviceId 是官方卡身份、pkg 是数据归属，两者结合既是
+        // 门控与档案查询的依据，也是「应用名单 × 官方模板」徽标的配对来源。
+        // 内存表宿主一重启就丢，落盘后随 prefs 回放。
+        try {
+            Context context = hostContext != null ? hostContext : currentAppContext();
+            if (context == null) return;
+            android.content.SharedPreferences prefs =
+                    context.getSharedPreferences("linkage_cache", Context.MODE_PRIVATE);
+            StringBuilder csv = new StringBuilder(prefs.getString("renderMap", ""));
+            if (csv.length() > 0) csv.append(',');
+            csv.append(serviceId).append(':').append(pkg);
+            // 上限 128 条（每条约 60 字符，超限整体清空重来——配对可由数据事件重建）。
+            if (csv.length() > 8000) csv.setLength(0);
+            prefs.edit().putString("renderMap", csv.toString()).apply();
+        } catch (RuntimeException error) {
+            Log.w(TAG, "renderMap persist failed", error);
+        }
+    }
+
+    /** 从宿主 prefs 回放学到的 sid→pkg 配对（进程启动后首次调用生效）。 */
+    private static void restoreRenderMap(Context context) {
+        if (renderMapRestored) return;
+        renderMapRestored = true;
+        try {
+            String csv = context.getSharedPreferences("linkage_cache", Context.MODE_PRIVATE)
+                    .getString("renderMap", "");
+            if (csv == null || csv.isEmpty()) return;
+            synchronized (renderSourceMap) {
+                for (String pair : csv.split(",")) {
+                    int sep = pair.indexOf(':');
+                    if (sep <= 0 || sep == pair.length() - 1) continue;
+                    renderSourceMap.putIfAbsent(pair.substring(0, sep), pair.substring(sep + 1));
+                }
+            }
+        } catch (RuntimeException error) {
+            Log.w(TAG, "renderMap restore failed", error);
+        }
+    }
+
+    /**
+     * 渲染/解码卡的转发门控——与通知通路同一套名单规则。
+     *
+     * <p>此前这条链（applyViewText → adoptRenderCard）完全没有名单检查：
+     * 用户在列表里关掉京东，京东卡照样推到手表，看起来像「改名单必须重启运动健康」。
+     * 现在按真实来源包名（renderSource）判生效态：仅选中模式勾了才转发；
+     * 全部应用模式默认转发、显式关闭即屏蔽。配置读不到时不拦（fail-open），
+     * 避免 Provider 暂时不可达把所有卡片误杀。
+     */
+    private boolean renderAllowed(String serviceId) {
+        String pkg = renderSource(serviceId);
+        Context context = hostContext != null ? hostContext : currentAppContext();
+        if (context == null) return true;
+        try {
+            Bundle settings = resolveSettings(context, pkg, null);
+            if (settings == null) return true;
+            return settings.getBoolean("liveEnabled", false) && settings.getBoolean("enabled", false);
+        } catch (RuntimeException error) {
+            return true;
+        }
     }
 
     /**
@@ -986,28 +1275,35 @@ final class XiaomiLiveRelay {
      * {@link #post} 才赋值，宿主刚重启、卡片先到时会静默空转。
      */
     private void markObserved(String pkg) {
+        markObserved(pkg, null);
+    }
+
+    private void markObserved(String pkg, String sid) {
         Context context = hostContext != null ? hostContext : currentAppContext();
         if (context == null || pkg == null || pkg.isEmpty()) return;
         if (RENDER_SOURCE.equals(pkg)) return;
         // 幂等早退：进度卡的 data 事件每秒级重复，每个包进程生命周期内
         // 只做一次完整入册尝试（callHost IPC + 广播 + PM 查名都是重复开销）。
         // 入册失败后的兜底是暂存 + UI 拉取，重试广播没有增量收益。
-        if (!observedOnce.add(pkg)) return;
+        if (!observedOnce.add(pkg + (sid == null ? "" : "@" + sid))) return;
         String label = appLabel(context, pkg);
         Bundle observed = new Bundle();
         observed.putBoolean("observed", true);
         observed.putString("label", label);
+        if (sid != null) observed.putString("sid", sid);
         Bundle result = SourceSettings.callHost(context, "status", pkg, observed);
         // ColorOS 上宿主拉不起本模块 Provider（callHost 静默失败），广播给模块的
         // 静态接收器补一路——广播送达时系统顺带拉起模块进程，这是 Provider 做不到的。
         // 必须 setClassName 显式指定组件：Android 8+ 的静态接收器收不到隐式广播
-        // （setPackage 仍算隐式，会被静默丢弃）。
+        // （setPackage 仍算隐式，会被静默丢弃）。sid 随广播带回去做 sid↔pkg 配对。
         try {
-            context.sendBroadcast(new Intent(ObservedReceiver.ACTION_OBSERVED)
+            Intent observedIntent = new Intent(ObservedReceiver.ACTION_OBSERVED)
                     .setClassName(ObservedReceiver.MODULE_PACKAGE,
                             ObservedReceiver.class.getName())
                     .putExtra("pkg", pkg)
-                    .putExtra("label", label));
+                    .putExtra("label", label);
+            if (sid != null) observedIntent.putExtra("sid", sid);
+            context.sendBroadcast(observedIntent);
         } catch (RuntimeException error) {
             Log.w(TAG, "Observed broadcast failed", error);
         }
@@ -1142,8 +1438,16 @@ final class XiaomiLiveRelay {
      */
     private void applyRenderText(ActiveEntry entry, String raw, int progress) {
         if (raw == null) return;
+        String sid = entry.key.substring(RENDER_PREFIX.length());
+        // 更新时也过名单门控：用户中途关掉应用开关，已建的卡立即收掉，
+        // 而不是留在表上等自然结束。媒体卡仍只受 mediaLiveAllowed 管。
+        if (!looksLikeMedia(raw) && !renderAllowed(sid)) {
+            cancelRenderFinish(sid);
+            finishRenderCard(sid);
+            return;
+        }
         // 卡片又出现了，撤销待执行的收尾。
-        cancelRenderFinish(entry.key.substring(RENDER_PREFIX.length()));
+        cancelRenderFinish(sid);
         java.util.List<String> parts = new java.util.ArrayList<>(4);
         // 媒体卡（标题|作者|当前|总长）：从两段读数换算进度百分比。
         int mediaProgress = -1;
@@ -1190,6 +1494,16 @@ final class XiaomiLiveRelay {
         entry.lastSentAt = SystemClock.elapsedRealtime();
         Log.i(TAG, "render card applied title=" + title + " body=" + body
                 + (progress >= 0 ? " progress=" + progress : ""));
+        // 终态收窗：外卖/快递/打车这类进度卡到达 100%（已送达/已到达）就是业务
+        // 终点。手机的「已送达」卡片会一直挂着（订单完成态展示，ULE 容器复用不
+        // 触发 detach），等它的 hide 广播会永远等不到——手表实况窗就停在 100%
+        // 不消失（实测）。展示完成态 15 秒后主动收窗；期间若真有新内容（少见的
+        // 物流补充信息）会被下一条 applyRenderText 的 cancelRenderFinish 取消。
+        // 媒体卡不在此列：播放到 100% 不代表用户放下了（循环播放/切歌），仍由
+        // detach 的 hide 广播管收尾。
+        if (progress >= 100 && !looksLikeMedia(raw)) {
+            scheduleRenderFinish(sid);
+        }
     }
 
     /**
@@ -1403,6 +1717,11 @@ final class XiaomiLiveRelay {
         if (cached != null) {
             LinkageDiagnostics.mark("LIVE_SETTINGS_CACHED");
             Log.i(TAG, "Using cached linkage settings for " + source);
+            // 离线兜底路径同样回放卡包档案：缓存里存的是推送过的档案 JSON。
+            String cachedProfiles = cached.getString("profiles");
+            if (cachedProfiles != null && DYNAMIC_PROFILES.isEmpty()) {
+                applyDynamicProfiles(cachedProfiles);
+            }
         }
         return cached;
     }
@@ -1417,9 +1736,16 @@ final class XiaomiLiveRelay {
         out.putBoolean("probe", config.getBoolean("probe", false));
         out.putInt("progressTemplate", config.getInt("progressTemplate", 1));
         java.util.List<String> packages = enabledList(config);
+        java.util.List<String> disabled = disabledList(config);
         java.util.List<Integer> categories = config.getIntegerArrayList("categoryValues");
         int index = packages == null ? -1 : packages.indexOf(source);
-        out.putBoolean("enabled", index >= 0);
+        // 生效态三态语义：
+        // - 仅选中模式：勾了才转发（enabledPackages 含本包）；
+        // - 全部应用模式：默认转发，但用户显式关闭过的（disabledPackages）永远屏蔽。
+        // 这样「跳转服务」类卡片想不显示，直接关掉对应应用的开关即可，两种模式下都生效。
+        boolean explicitOff = disabled != null && disabled.contains(source);
+        boolean syncAll = config.getBoolean("syncAllFocus", false);
+        out.putBoolean("enabled", syncAll ? !explicitOff : index >= 0);
         out.putInt("categories",
                 index >= 0 && categories != null && index < categories.size()
                         ? categories.get(index) : 0);
@@ -1448,14 +1774,44 @@ final class XiaomiLiveRelay {
         return null;
     }
 
+    /** 「显式关闭」的来源列表（全部应用模式下的屏蔽例外），与 {@link #enabledList} 同构。 */
+    private static java.util.List<String> disabledList(Bundle config) {
+        if (config == null) return null;
+        Object raw = config.get("disabledPackages");
+        if (raw instanceof String[]) return java.util.Arrays.asList((String[]) raw);
+        if (raw instanceof java.util.ArrayList) {
+            java.util.ArrayList<String> list = new java.util.ArrayList<>();
+            for (Object item : (java.util.ArrayList<?>) raw) {
+                if (item instanceof String) list.add((String) item);
+            }
+            return list;
+        }
+        return null;
+    }
+
     /**
      * 把最近一次成功读取的联动配置留存在宿主进程自己的 SharedPreferences 里。
      *
      * <p>宿主进程是被注入的目标应用，写得进自己的目录，不需要跨应用权限。
      * 这样即使模块 App 之后被系统限制启动，实况窗仍能按上次配置工作。
      */
-    private void cacheSettings(Context host, String source, Bundle settings) {
+    /**
+     * 把最近一次成功读取的联动配置留存在宿主进程自己的 SharedPreferences 里。
+     *
+     * <p>宿主进程是被注入的目标应用，写得进自己的目录，不需要跨应用权限。
+     * 这样即使模块 App 之后被系统限制启动，实况窗仍能按上次配置工作。
+     *
+     * <p>名单存<b>全量</b>而非按来源分键：旧实现每个来源各写一个
+     * {@code enabled.<pkg>} 键，只有 Provider 可达瞬间恰好流过的卡才会入缓存
+     * ——ColorOS 上模块进程常驻被冻结（oplus startup 拦截），新卡第一次出现
+     * 时 callHost 大概率失败，缓存里永远查无此包，被当「未勾选」整体过滤
+     * （淘宝闪购 me.ele 实测就这么漏掉的）。全量名单一次成功全量保存，
+     * 之后任何卡都能查到。
+     */
+    private static void cacheSettings(Context host, String source, Bundle settings) {
         try {
+            java.util.List<String> enabled = enabledList(settings);
+            java.util.List<String> disabled = disabledList(settings);
             host.getSharedPreferences("linkage_cache", Context.MODE_PRIVATE).edit()
                     .putBoolean("liveEnabled", settings.getBoolean("liveEnabled", false))
                     .putBoolean("syncAllFocus", settings.getBoolean("syncAllFocus", false))
@@ -1464,7 +1820,12 @@ final class XiaomiLiveRelay {
                     .putBoolean("probe", settings.getBoolean("probe", false))
                     .putInt("progressTemplate", settings.getInt("progressTemplate", 1))
                     .putInt("categories", settings.getInt("categories", 0))
+                    .putString("enabledPackages",
+                            enabled == null ? "" : android.text.TextUtils.join(",", enabled))
+                    .putString("disabledPackages",
+                            disabled == null ? "" : android.text.TextUtils.join(",", disabled))
                     .putBoolean("enabled." + source, settings.getBoolean("enabled", false))
+                    .putString("profiles", settings.getString("profiles"))
                     .putLong("savedAt", System.currentTimeMillis())
                     .apply();
         } catch (RuntimeException error) {
@@ -1486,7 +1847,26 @@ final class XiaomiLiveRelay {
             settings.putBoolean("probe", prefs.getBoolean("probe", false));
             settings.putInt("progressTemplate", prefs.getInt("progressTemplate", 1));
             settings.putInt("categories", prefs.getInt("categories", 0));
-            settings.putBoolean("enabled", prefs.getBoolean("enabled." + source, false));
+            String cachedProfiles = prefs.getString("profiles", null);
+            if (cachedProfiles != null && !cachedProfiles.isEmpty()) {
+                settings.putString("profiles", cachedProfiles);
+            }
+            // 全量名单回放 perSource 语义：仅选中模式看勾选列表，
+            // 全部应用模式看显式关闭列表；没有全量名单的旧缓存退回单键。
+            String enabledCsv = prefs.getString("enabledPackages", null);
+            String disabledCsv = prefs.getString("disabledPackages", "");
+            if (enabledCsv != null) {
+                java.util.List<String> enabled =
+                        enabledCsv.isEmpty() ? new java.util.ArrayList<>()
+                                : java.util.Arrays.asList(enabledCsv.split(","));
+                java.util.List<String> disabled = disabledCsv.isEmpty()
+                        ? new java.util.ArrayList<>() : java.util.Arrays.asList(disabledCsv.split(","));
+                boolean syncAll = settings.getBoolean("syncAllFocus", false);
+                settings.putBoolean("enabled",
+                        syncAll ? !disabled.contains(source) : enabled.contains(source));
+            } else {
+                settings.putBoolean("enabled", prefs.getBoolean("enabled." + source, false));
+            }
             return settings;
         } catch (RuntimeException error) {
             return null;
